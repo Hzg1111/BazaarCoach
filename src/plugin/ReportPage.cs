@@ -1,0 +1,54 @@
+using Newtonsoft.Json.Linq;
+
+// The explicit request belongs to the encounter seen on the input frame.
+// Never change that identity when a later snapshot supersedes an older write.
+internal sealed class ReportPage
+{
+    private readonly JToken run, state, hero;
+    private readonly JObject[] choices;
+
+    private ReportPage(JObject frame, JObject[] offered)
+    {
+        run = frame["run"];
+        state = frame["state"];
+        hero = frame["player"]["hero"];
+        choices = offered;
+    }
+
+    private static JObject Find(JArray cards, string id)
+    {
+        foreach (JObject card in cards)
+            if ((string)card["id"] == id) return card;
+        return null;
+    }
+
+    internal static ReportPage Bind(JObject frame)
+    {
+        var selected = frame?["state"]?["selection"] as JArray;
+        var cards = frame?["cards"] as JArray;
+        if (selected == null || selected.Count == 0 || cards == null ||
+            frame["run"] == null || frame["player"]?["hero"] == null) return null;
+        var offered = new JObject[selected.Count];
+        for (int i = 0; i < selected.Count; ++i)
+        {
+            offered[i] = Find(cards, (string)selected[i]);
+            if (offered[i] == null) return null;
+        }
+        return new ReportPage(frame, offered);
+    }
+
+    internal bool Matches(JObject frame)
+    {
+        var cards = frame?["cards"] as JArray;
+        if (cards == null || !JToken.DeepEquals(run, frame["run"]) ||
+            !JToken.DeepEquals(state, frame["state"]) ||
+            !JToken.DeepEquals(hero, frame["player"]?["hero"])) return false;
+        foreach (var old in choices)
+        {
+            var card = Find(cards, (string)old["id"]);
+            if (card == null || !JToken.DeepEquals(old["template"], card["template"]) ||
+                !JToken.DeepEquals(old["type"], card["type"])) return false;
+        }
+        return true;
+    }
+}

@@ -1,0 +1,10 @@
+{
+  "python.tar.gz": {
+    "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.12.16%2B20261215-x86_64-pc-windows-msvc-install_only.tar.gz",
+    "sha256": "b5bd28026facbca690b9bd546d98e638a1fa9351298de0896f0d31073c4e7a81"
+  },
+  "powershell.zip": {
+    "url": "https://github.com/PowerShell/PowerShell/releases/download/v7.6.11/PowerShell-7.6.11-win-x64.zip",
+    "sha256": "6be9b24d7675e053209e4c7a388f01524d95c8eb083523b45ee40523d91a463a"
+  }
+}

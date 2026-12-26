@@ -1,0 +1,25 @@
+# Build outputs and third-party runtime cache
+/build/
+/dist/
+/.cache/
+*.dll
+*.pdb
+*.exe
+*.tar.gz
+*.zip
+__pycache__/
+*.py[cod]
+.venv/
+.vs/
+*.user
+# Private game state, config and local diagnostics
+live/
+*.log
+*.cfg
+*.db
+*.db-*
+*.bytes
+*.sqlite*
+*.jsonl
+snapshot*.json
+.env*

@@ -1,0 +1,169 @@
+"""End-to-end test in an isolated Steam-shaped directory. No game launch or live data."""
+import argparse
+from contextlib import closing
+import hashlib
+import json
+import os
+from pathlib import Path
+from queue import Queue
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+import zipfile
+
+
+def need(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
+def digest(file):
+    return hashlib.sha256(file.read_bytes()).hexdigest()
+
+
+def board(game, mode, session):
+    # Construct a synthetic board from names only. Exact IDs and templates stay local.
+    with closing(sqlite3.connect(":memory:")) as db:
+        with zipfile.ZipFile(game / "TheBazaar_Data/StreamingAssets/GameData.db.zip") as archive:
+            db.deserialize(archive.read("GameData.db"))
+        ids = {(kind, name): uid for uid, kind, name in db.execute(
+            "SELECT Id,json_extract(Data,'$.Type'),json_extract(Data,'$.InternalName') FROM cards")}
+
+    def card(key, kind, name, **extra):
+        return dict(id=key, name=name, type=kind, template=ids[kind, name], **extra)
+    options = ([card(str(i), "CombatEncounter", name) for i, name in enumerate(
+                ("Thug", "Grandfather Klok", "Fairy Circle"))] if mode == "pve" else
+               [card("event", "EventEncounter", "Colt", tier="Silver")])
+    items = [card("item"+str(i), "Item", name, owner="player", tier=tier, socket="Socket_"+str(slot),
+                  section=section, enchant=enchant)
+             for i, (name, tier, slot, section, enchant) in enumerate((
+                ("Submarine", "Silver", 2, "Hand", "Fiery"), ("Suppressor", "Gold", 5, "Hand", "Turbo"),
+                ("Rifle", "Silver", 0, "Hand", None), ("Swash Buckle", "Gold", 0, "Stash", None),
+                ("Clamera", "Silver", 2, "Stash", None), ("Ramrod", "Silver", 3, "Stash", None)))]
+    return dict(source="coach_snapshot", seq=1, session=session, run=dict(day=6, hour=3),
+                state=dict(name="Choice", selection=[it["id"] for it in options]), cards=options+items,
+                player=dict(hero="Vanessa", attributes=dict(HealthMax=950, Health=950, Level=6,
+                                                            Gold=11, Prestige=12, Income=5)))
+
+
+def simulate(game, tmp, mode):
+    session = uuid.uuid4().hex
+    data = board(game, mode, session)
+    snapshot = tmp / "synthetic.json"
+    base = game / "BepInEx/BazaarCoach"
+    env = dict(os.environ, BAZAARCOACH_SNAPSHOT=str(snapshot), PATH=os.environ["SystemRoot"] + r"\System32")
+
+    def write():
+        data["t"] = round(time.time() * 1000)
+        scratch = snapshot.with_suffix(".tmp")
+        scratch.write_text(json.dumps(data), encoding="utf8")
+        scratch.replace(snapshot)
+
+    write()
+    command = [base/"runtime/python/python.exe", "-E", "-s", "-B", "-u", "-X", "utf8",
+               base/"engine/pve_bridge.py", "--stdio", "--session", session]
+    with subprocess.Popen(command, cwd=base/"engine", env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True, encoding="utf8") as proc:
+        result = Queue()
+
+        def reader():
+            for line in proc.stdout:
+                result.put(json.loads(line))
+            result.put({"status": "error", "message": "Unexpected EOF"})
+
+        thread = threading.Thread(target=reader, daemon=True)
+        thread.start()
+        try:
+            info = result.get(timeout=20)
+            need(info["status"] == "info" and info["mode"] == mode, info)
+            if mode == "pve":
+                need(all(r["hp"] == 0 for r in info["rows"]), "Base HP leaked during loading")
+            for samples in (16, 64):
+                write()
+                proc.stdin.write("refresh " + info["key"] + "\n")
+                proc.stdin.flush()
+                start = time.monotonic()
+                while True:
+                    msg = result.get(timeout=100)
+                    if msg["status"] != "running":
+                        break
+                need(msg["status"] == "ready" and msg["samples"] == samples and len(msg["rows"]) == 3, msg)
+                if mode == "pve":
+                    need(all(r.get("hp") and r["win"] >= 0 for r in msg["rows"]), msg)
+                    rows = {r["index"]: r for r in msg["rows"]}
+                    need(rows[1]["hp"] == 5760 and rows[1]["preset_hp"] == 2550, "Thug aura mismatch")
+                    need("银级估算" in rows[2]["estimate"], "Missing tier correction for Grandfather Klok")
+                    need(rows[3]["wins"] >= 0 and rows[3]["samples"] == samples, "Fairy Circle missing")
+                    print("Thug HP", rows[1]["hp"], "Klok", rows[2]["estimate"], "Fairy Circle",
+                          rows[3]["wins"], "/", samples, flush=True)
+                else:
+                    need(any(r["recommended"] and r["board"] for r in msg["rows"]) and
+                         all(r["win"] < 0 and r["damage"] >= 0 for r in msg["rows"]), msg)
+                print(f"{mode}, {samples} trials, {len(msg['rows'])} rows, {time.monotonic()-start:.2f}s", flush=True)
+            # A sale on this page marks the report stale without starting a new simulation.
+            data["cards"].pop()
+            data["seq"] += 1
+            write()
+            stale = result.get(timeout=8)
+            need(stale.get("stale") and stale["rows"] == msg["rows"] and stale["status"] == "ready", stale)
+            proc.stdin.write("stop\n")
+            proc.stdin.flush()
+            need(proc.wait(10) == 0, "Unexpected exit code")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            thread.join(timeout=3)
+
+
+def run(client, package, tmp):
+    game, release = tmp / "测试 The Bazaar", tmp / "解压 Release"
+    game.mkdir()
+    (game / "TheBazaar.exe").touch()
+    bep = game / "BepInEx"
+    plugins = bep / "plugins"
+    plugins.mkdir(parents=True)
+    src = client / "BepInEx"
+    shutil.copytree(src/"core", bep/"core")
+    streaming = Path("TheBazaar_Data/StreamingAssets")
+    (game / streaming / "translations").mkdir(parents=True)
+    for name in ("GameData.db.zip", "translations/zh-CN.bytes"):
+        shutil.copyfile(client / streaming / name, game / streaming / name)
+    shutil.copytree(client/"TheBazaar_Data/Managed", game/"TheBazaar_Data/Managed")
+    with zipfile.ZipFile(package) as z:
+        need(all(not p.startswith(("/", "\\")) and not set(p.split("/")) & {"..", "."}
+                 and ":" not in p and "\\" not in p for p in z.namelist()), "Unexpected ZIP paths")
+        z.extractall(release)
+
+    def setup(action, ok=True):
+        exe = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        rc = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
+                             release/"setup.ps1", "-Game", game, "-Action", action, "-NonInteractive"],
+                            timeout=240, cwd=release).returncode
+        need((rc == 0) == ok, f"Unexpected {action} result {rc}")
+
+    target = plugins / "BazaarCoach.dll"
+    setup("Install", ok=False)  # missing hard dependency
+    need(not target.exists(), "Installed without BPP")
+    bpp = plugins / "BazaarPlusPlus.dll"
+    shutil.copyfile(next((src/"plugins").rglob(bpp.name)), bpp)
+    original = digest(bpp)
+    setup("Install")
+    setup("Check")
+    for mode in ("pve", "formation"):
+        simulate(game, tmp, mode)
+    setup("Uninstall")
+    need(not target.exists() and not (bep/"BazaarCoach").exists() and digest(bpp) == original, "Uninstall failed")
+    print("PASS: separate client, both modes, offline install, BPP preserved")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--game", type=Path, required=True)
+    parser.add_argument("--zip", type=Path, required=True)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="bc-") as temp:
+        run(args.game.resolve(), args.zip.resolve(), Path(temp))

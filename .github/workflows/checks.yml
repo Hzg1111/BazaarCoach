@@ -1,0 +1,38 @@
+name: Offline checks
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Synthetic combat and session tests
+        run: python -B -X utf8 -m unittest discover -s tests/engine -v
+      - name: Snapshot publication
+        run: pwsh -NoProfile -File tests/plugin/test.ps1
+      - name: Report size and viewport bounds
+        run: pwsh -NoProfile -File tests/plugin/test_size.ps1
+      - name: Hidden report preparation and early hotkeys
+        run: pwsh -NoProfile -File tests/plugin/test_hud.ps1
+      - name: Transport, UI state and failure handling
+        run: pwsh -NoProfile -File tests/plugin/test_transport.ps1 -Python python.exe
+      - name: Validate installer syntax and source packaging
+        shell: pwsh
+        run: |
+          $errors = $null
+          $path = (Resolve-Path scripts/installer/setup.ps1).Path
+          $null = [Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$errors)
+          if ($errors) { throw ($errors | Out-String) }
+          python -B -X utf8 scripts/release.py --source-only
