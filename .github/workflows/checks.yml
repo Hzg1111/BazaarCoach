@@ -26,6 +26,8 @@ jobs:
         run: pwsh -NoProfile -File tests/plugin/test_size.ps1
       - name: Hidden report preparation and early hotkeys
         run: pwsh -NoProfile -File tests/plugin/test_hud.ps1
+      - name: Deferred update installation
+        run: pwsh -NoProfile -File tests/plugin/test_update_install.ps1
       - name: Transport, UI state and failure handling
         run: pwsh -NoProfile -File tests/plugin/test_transport.ps1 -Python python.exe
       - name: Validate installer syntax and source packaging

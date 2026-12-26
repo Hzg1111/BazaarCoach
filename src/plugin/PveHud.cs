@@ -168,6 +168,12 @@ internal sealed class PveHud
     private readonly CoachFace[] faces = new CoachFace[3], bars = new CoachFace[3];
     private readonly Text[] indices = new Text[3], names = new Text[3], hp = new Text[3],
         current = new Text[3], recommended = new Text[3];
+    private Action checkUpdate, installUpdate, toggleNotify;
+    private CoachFace updateTab, updateAction, notification;
+    private GameObject updatePage, dockDot, tabDot;
+    private Text tabLabel, updateStatus, updateLabel, notificationLabel;
+    private string statusText="可手动检查是否有新版本。", actionText="检查更新";
+    private bool canInstall, updating, notify, hasNew;
     private static RectTransform Node(Transform parent, string name, float x, float y, float w, float h)
     {
         var t=(RectTransform)new GameObject(name,typeof(RectTransform)).transform;
@@ -250,7 +256,7 @@ internal sealed class PveHud
     // hierarchy inactive until a real opening, including the early-hotkey case.
     private int stage;
     private PveView pendingOpen;
-    internal bool Prepared { get { return stage>=13; } }
+    internal bool Prepared { get { return stage>=15; } }
     internal int Stage { get { return stage; } }
 
     internal void PrepareStep()
@@ -275,6 +281,8 @@ internal sealed class PveHud
             case 12:
                 font.RequestCharactersInTexture("选野怪时比较胜率，其他选项页比较站位。",14,FontStyle.Normal);
                 break;
+            case 13: BuildUpdateTab(); break;
+            case 14: BuildUpdatePage(); break;
             default: return;
         }
         ++stage;
@@ -301,9 +309,9 @@ internal sealed class PveHud
         fade=window.gameObject.AddComponent<CanvasGroup>();
         var bar=Face(window,"拖动",2,2,W-4,38,Raised,default(Color32),10);
         bar.raycastTarget=true; bar.Drag=Move;
-        Icon(bar.transform,9,6,26);
-        title=Label(bar.transform,"对局分析",40,0,82,38,18,Body,TextAnchor.MiddleLeft,true);
-        day=Label(bar.transform,"",124,0,78,38,14,Gold);
+        Icon(bar.transform,7,7,24);
+        title=Label(bar.transform,"对局分析",34,0,72,38,17,Body,TextAnchor.MiddleLeft,true);
+        day=Label(bar.transform,"",106,0,50,38,13,Gold,TextAnchor.MiddleCenter);
         header=bar.transform;
     }
     private void BuildControls()
@@ -324,6 +332,92 @@ internal sealed class PveHud
         empty=Node(window,"提示",0,42,W,92).gameObject;
         emptyTitle=Label(empty.transform,"",15,4,338,26,16,Body,TextAnchor.MiddleLeft,true);
         emptyDesc=Label(empty.transform,"",15,31,338,59,14,Soft,TextAnchor.UpperLeft,false,true);
+    }
+    internal void BindUpdates(Action check, Action install, Action toggleNotify)
+    {
+        checkUpdate=check;
+        installUpdate=install;
+        this.toggleNotify=toggleNotify;
+        if(updateTab!=null) updateTab.gameObject.SetActive(check!=null);
+    }
+
+    // The controller may publish state before the HUD has finished warming up.
+    // Updating these labels must never switch pages or open the window.
+    internal void ShowUpdates(string status, string actionText, bool canInstall, bool busy, bool notify, bool hasNew)
+    {
+        statusText=status;
+        this.actionText=actionText;
+        this.canInstall=canInstall;
+        updating=busy;
+        this.notify=notify;
+        this.hasNew=hasNew;
+        if(updatePage!=null) PaintUpdates();
+    }
+
+    private void BuildUpdateTab()
+    {
+        updateTab=HeaderControl(header,"插件更新",158,46,ToggleUpdatePage);
+        tabLabel=Label(updateTab.transform,"更新",0,0,46,28,14,Gold,TextAnchor.MiddleCenter);
+        updateTab.gameObject.SetActive(checkUpdate!=null);
+        tabDot=Face(updateTab.transform,"有新版本",38,-2,9,9,Light,Base,5).gameObject;
+        dockDot=Face(dock.transform,"有新版本",39,2,11,11,Light,Base,6).gameObject;
+        tabDot.SetActive(false);
+        dockDot.SetActive(false);
+    }
+
+    private void BuildUpdatePage()
+    {
+        var p=Node(window,"版本管理",0,42,W,170);
+        updatePage=p.gameObject;
+        updatePage.SetActive(false);
+        Label(p,"BazaarCoach  v"+RuntimePaths.Version,16,10,186,30,16,Body,TextAnchor.MiddleLeft,true);
+        notification=Face(p,"启动检查",202,10,150,30,Button,Line,7,delegate{toggleNotify?.Invoke();});
+        notificationLabel=Label(notification.transform,"",0,0,150,30,14,Soft,TextAnchor.MiddleCenter);
+        updateStatus=Label(p,"",16,44,336,58,15,Soft,TextAnchor.MiddleLeft,false,true);
+        updateAction=Face(p,"检查或下载",16,108,336,34,Button,Gold,8,delegate{
+            if(!updating) (canInstall?installUpdate:checkUpdate)?.Invoke();
+        });
+        updateLabel=Label(updateAction.transform,"",0,0,336,34,16,Body,TextAnchor.MiddleCenter,true);
+        Label(p,"启动检查只提醒，点击下载后才更新。",16,143,336,27,13,Quiet,TextAnchor.MiddleCenter);
+        PaintUpdates();
+    }
+
+    private void PaintUpdates()
+    {
+        dockDot.SetActive(hasNew);
+        tabDot.SetActive(hasNew && !updatePage.activeSelf);
+        notificationLabel.text=notify?"启动时检查更新 · 开":"启动时检查更新 · 关";
+        notificationLabel.color=notify?Green:Soft;
+        notification.color=notify?Selected:Button;
+        updateStatus.text=statusText;
+        updateStatus.color=hasNew?Light:Soft;
+        updateLabel.text=actionText;
+        updateLabel.color=updating?Quiet:Body;
+        updateAction.raycastTarget=!updating;
+        updateAction.Hover=C(0xAA7629);
+        updateAction.color=updating?Button:C(0x8C6124);
+    }
+
+    private void ToggleUpdatePage()
+    {
+        if(lastView==null) return;
+        if(updatePage.activeSelf)
+        {
+            updatePage.SetActive(false);
+            Paint(lastView);
+            return;
+        }
+        content.SetActive(false);
+        empty.SetActive(false);
+        hint.gameObject.SetActive(false);
+        action.gameObject.SetActive(false);
+        title.text="插件更新";
+        day.text="";
+        tabLabel.text="返回";
+        updatePage.SetActive(true);
+        tabDot.SetActive(false);
+        window.sizeDelta=new Vector2(W,218);
+        Place();
     }
     private void BuildHeading()
     {
@@ -470,6 +564,7 @@ internal sealed class PveHud
     internal void Hide()
     {
         pendingOpen=null;
+        if(updatePage!=null && updatePage.activeSelf) updatePage.SetActive(false);
         if(window!=null && window.gameObject.activeSelf) window.gameObject.SetActive(false);
     }
     internal void Park()
@@ -587,11 +682,16 @@ internal sealed class PveHud
         }
         if(lastView!=v) expanded=false;
         lastView=v;
+        if(updatePage.activeSelf) return;
+        tabLabel.text="更新";
+        tabDot.SetActive(hasNew);
+        hint.gameObject.SetActive(true);
+        action.gameObject.SetActive(true);
         bool page=v.IsPage, formation=page && v.IsFormation;
         bool ready=v.Status=="ready" || (v.Status=="running" && v.Samples>0);
         content.SetActive(page); empty.SetActive(!page);
         title.text=formation?"站位优化":page?"野怪对战":"对局分析";
-        day.text=v.Day>0?"第 "+v.Day+" 天":"";
+        day.text=v.Day>0?"第"+v.Day+"天":"";
         int footer=135;
         if(!page)
         {

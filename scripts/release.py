@@ -23,7 +23,7 @@ DOCUMENTS = ("README.md", "CHANGELOG.md", "LICENSE", "THIRD-PARTY.md", "VERSION"
 SOURCE = (*DOCUMENTS, ".gitignore", ".gitattributes", "docs/*.md",
           "scripts/release.py", "scripts/build.ps1", "scripts/runtimes.lock.json",
           *("scripts/installer/" + name for name in USER_FILES),
-          "src/plugin/*.cs", "src/engine/*.py", "src/engine/battle/*.cs",
+          "src/plugin/*.cs", "src/engine/*.py", "src/engine/install_update.ps1", "src/engine/battle/*.cs",
           "vendor/AlphaBazaar/LICENSE", "vendor/AlphaBazaar/bridge/sandbox/*/*.cs",
           "tests/engine/*.py", "tests/plugin/*.ps1", "tests/plugin/*.cs", "tests/*.py",
           ".github/workflows/*.yml", ".github/ISSUE_TEMPLATE/*.yml")
@@ -128,6 +128,8 @@ def stage(game, cache, tmp):
     copy(tmp / "bin/CoachBattle.dll", app / "engine/battle/CoachBattle.dll")
     for path in sorted((ROOT / "src/engine").glob("*.py")):
         copy(checked_text(path), app / "engine" / path.name)
+    helper = checked_text(ROOT / "src/engine/install_update.ps1")
+    (app / "engine" / helper.name).write_text(helper.read_text("utf-8-sig"), encoding="utf-8-sig", newline="\r\n")
     for name in USER_FILES:
         script = checked_text(ROOT / "scripts/installer" / name)
         # .cmd and PowerShell 5.1 must also work after a Linux git checkout.

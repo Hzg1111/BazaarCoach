@@ -31,15 +31,21 @@ def _idle():
                 message="等待野怪选项或可调整的阵容", rows=[])
 
 
-def _snapshot(path, session):
+def _read_frame_file(read):
+    # Windows can briefly report a missing name or a sharing conflict during
+    # replacement. Retry both stat and open on this background reader only.
     for attempt in range(3):
         try:
-            state = json.loads(path.read_text(encoding="utf-8-sig"))
-            break
+            return read()
         except OSError as exc:
-            if getattr(exc, "winerror", None) not in (32, 33) or attempt == 2:
+            transient = isinstance(exc, FileNotFoundError) or getattr(exc, "winerror", None) in (32, 33)
+            if not transient or attempt == 2:
                 raise
             time.sleep(.002)
+
+
+def _snapshot(path, session):
+    state = json.loads(_read_frame_file(lambda: path.read_text(encoding="utf-8-sig")))
     if (not isinstance(state, dict) or state.get("demo")
             or state.get("session") != session
             or type(state.get("t")) is not int or not -2 <= time.time() - state["t"] / 1000 <= 15):
@@ -227,7 +233,8 @@ def _formation_summary(info, result):
     # On ties keep the current position, then prefer moving to swapping items.
     leader = max(candidates, key=lambda i: output(candidates[i]))
     rows[leader-1]["recommended"] = True
-    notes = [f"同日估血 {info['targetHp']} · 无防御靶 · 仅比较输出"]
+    equipment = f" · {damage['items']} 件模拟装备" if damage.get("items") else ""
+    notes = [f"同日估血 {info['targetHp']}{equipment} · 无防御靶 · 仅比较输出"]
     notes += [w for w in result.get("warnings") or [] if "本机野怪压力测试" not in w]
     return dict(info, status="ready", rows=rows, samples=samples,
                 tested=result["tested"], message=" · ".join(notes)[:125])
@@ -312,7 +319,7 @@ class Bridge:
         return simulation.simulate(state, **options, formation_review=formation, current=current)
 
     def _observe(self):
-        stamp = self.path.stat().st_mtime_ns
+        stamp = _read_frame_file(self.path.stat).st_mtime_ns
         if stamp == self.stamp and self.expires - 17 <= time.time() <= self.expires:
             return
         state = _snapshot(self.path, self.session)

@@ -254,9 +254,11 @@ function Invoke-HealthCheck {
     $previousEncoding = [Console]::OutputEncoding
     try {
         [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-        & "$app\runtime\python\python.exe" -E -s -B -X utf8 "$app\engine\healthcheck.py"
-        if ($LASTEXITCODE -ne 0) { throw "离线战斗引擎自检失败，退出码 $LASTEXITCODE" }
+        $output = & "$app\runtime\python\python.exe" -E -s -B -X utf8 "$app\engine\healthcheck.py"
+        $healthCode = $LASTEXITCODE
     } finally { [Console]::OutputEncoding = $previousEncoding }
+    foreach ($line in $output) { Write-Host $line }
+    if ($healthCode -ne 0) { throw "离线战斗引擎自检失败，退出码 $healthCode" }
 }
 
 function Get-InstalledState {

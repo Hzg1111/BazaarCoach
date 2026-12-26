@@ -68,6 +68,17 @@ class BridgeTests(unittest.TestCase):
         self.publish()
         self.assertEqual(self.client.poll()["status"], "idle")
 
+    def test_brief_rename_gap_preserves_the_page_but_missing_snapshot_expires(self):
+        key = self.client.poll()["key"]
+        self.publish()
+        stamp = self.path.stat()
+        data = self.path.read_text("utf8")
+        with patch.object(Path, "stat", side_effect=[FileNotFoundError(), stamp]), \
+             patch.object(Path, "read_text", side_effect=[FileNotFoundError(), data]):
+            self.assertEqual(self.client.poll()["key"], key)
+        self.path.unlink()
+        self.assertEqual(self.client.poll()["status"], "idle")
+
     def test_only_manual_requests_compute_and_refinement_is_explicit(self):
         with patch.object(simulation, "simulate", return_value=formation_report()) as run:
             packet = self.client.poll()

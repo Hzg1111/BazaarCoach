@@ -2683,8 +2683,21 @@ public sealed class CombatEngine
         // would have to transform itself. What the trigger picks by is its Target, the new card.
         if (trigger is TTriggerOnCardAfterTransform)
             return FilterMatches(shape.Target?.GetValue(trigger), listener, scope.TargetCard, null);
-        return FilterMatches(shape.Subject?.GetValue(trigger), listener,
-                             scope.SubjectCard, scope.SubjectPlayer)
+        var subject = shape.Subject?.GetValue(trigger);
+        bool subjectMatches;
+        if (trigger is (TTriggerOnCardDisabled or TTriggerOnCardPerformedDestruction)
+            && scope.SubjectCard is { State: ECardState.Disabled } broken
+            && subject is TTargetCardSection)
+        {
+            // Section queries omit disabled items. The victim (or a self-destructing
+            // source) still belonged to its side at the instant of destruction.
+            // Restore it only for this subject query, never for gates or actions.
+            broken.State = ECardState.Alive;
+            try { subjectMatches = FilterMatches(subject, listener, broken, null); }
+            finally { broken.State = ECardState.Disabled; }
+        }
+        else subjectMatches = FilterMatches(subject, listener, scope.SubjectCard, scope.SubjectPlayer);
+        return subjectMatches
                && FilterMatches(shape.Target?.GetValue(trigger), listener,
                                 scope.TargetCard, scope.TargetPlayer)
                && FilterMatches(shape.Source?.GetValue(trigger), listener,

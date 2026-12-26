@@ -188,15 +188,13 @@ def simulate(state, *, limit=24, samples=16, seed=41813, timeout=80,
         enemies.sort(key=lambda e: e["index"] != 3)
     names = _item_names(state, boards)
     labels = [" ".join(f"{pos}·{names[k]}" for k, pos in board) or "空场" for board in boards]
-    # Only the formation report needs a passive target. Avoid benchmarking
+    # Only the formation report needs a neutral target. Avoid benchmarking
     # every PvE encounter or testing cards that the player does not own.
-    targets = []
+    packet = battle_engine.request(state, boards, enemies, warnings)
     estimate = {}
     if formation_review:
         estimate = hero_hp.estimate(state["run"]["day"])
-        targets.append(dict(name="无防御目标", hp=estimate["hp"], attrs={}, hero="Common",
-                            monster=False, cards=[]))
-    packet = battle_engine.request(state, boards, enemies + targets, warnings)
+        estimate["items"] = battle_engine.add_training_target(packet, estimate)
     probe = max(2, min(12, samples//8))
     if current is not None and not current():
         raise battle_engine.Superseded("局面已变化")

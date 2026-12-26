@@ -37,6 +37,7 @@ python -B -X utf8 -m unittest discover -s tests/engine -v
 pwsh -NoProfile -File tests/plugin/test.ps1
 pwsh -NoProfile -File tests/plugin/test_size.ps1
 pwsh -NoProfile -File tests/plugin/test_hud.ps1
+pwsh -NoProfile -File tests/plugin/test_update_install.ps1
 pwsh -NoProfile -File tests/plugin/test_transport.ps1 -Python python.exe
 python -B -X utf8 scripts/release.py --source-only
 ```
@@ -46,7 +47,7 @@ python -B -X utf8 scripts/release.py --source-only
 完整发布测试使用本地已安装的游戏和 BPP，将必要引用复制到临时目录，放置空的进程占位文件，使用合成的牌面验证两个模式。只对临时副本调用安装和卸载。测试首先刻意省略 BPP，应看到一次依赖错误。之后完成安装、检查、两种模式的初测与复测、卖牌后保留结果和卸载，最后打印 PASS。游戏更新如更改了测试物品名或预设，需要人工复核样例。
 
 ```powershell
-python -B -X utf8 tests/release_smoke.py --game $game --zip dist/BazaarCoach-2.1.3-win-x64.zip
+python -B -X utf8 tests/release_smoke.py --game $game --zip dist/BazaarCoach-2.1.4-win-x64.zip
 ```
 
 游戏内已安装同版插件时，以下命令可对照真实卡库检查野怪。也可以给两条命令追加 `--app <解压目录>/payload/BepInEx/BazaarCoach` 测试未安装的完整包。用例会额外启动本机计算进程，建议在没有战斗时执行。
@@ -54,6 +55,8 @@ python -B -X utf8 tests/release_smoke.py --game $game --zip dist/BazaarCoach-2.1
 ```powershell
 python -B -X utf8 tests/transform_combat.py --game $game
 python -B -X utf8 tests/tag_combat.py --game $game
+python -B -X utf8 tests/control_combat.py --game $game
+python -B -X utf8 tests/destruction_combat.py --game $game
 python -B -X utf8 tests/monster_audit.py --game $game --samples 16
 python -B -X utf8 tests/monster_audit.py --game $game --samples 64 --stress --json build/audit.json
 ```
@@ -73,7 +76,7 @@ CI 不包含游戏资源，只验证不依赖客户端的部分。发布前还�
 1. 确认非商业许可、第三方声明和[游戏协议](https://store.steampowered.com/eula/1617400_eula_0)适用于拟发布用途。检查变更记录、VERSION、RuntimePaths.cs 和文档中的版本号一致。
 2. 仅将源码仓库推送至 GitHub。不要将 `build/`、`dist/`、`.cache/` 或本地游戏目录加入 Git。不要将整个工作区上传。
 3. 完整构建并验证最终 ZIP。源代码专用构建没有重新生成全套校验值，不可直接用其旧校验值发布。
-4. 创建对应标签的 Release，例如 `v2.1.3`。上传 `dist/` 的 Windows 完整包、源码 ZIP 和 `SHA256SUMS.txt`。发布说明中标出需要 BPP、可用的游戏版本和已验证范围。
-5. 玩家下载后可运行 `Get-FileHash -Algorithm SHA256 .\BazaarCoach-2.1.3-win-x64.zip`，与发布页给出的值核对。校验值用于检测文件变动，不能替代对发布来源的核实。
+4. 在 Hzg1111/BazaarCoach 创建草稿，标签用 `v2.1.4` 这样的三段版本号，上传 `dist/` 的 Windows 完整包、源码 ZIP 和 `SHA256SUMS.txt`。
+5. 确认附件名为 `BazaarCoach-2.1.4-win-x64.zip`、GitHub 生成的 SHA-256 与本地值一致，再发布为最新正式版。更新器从 [GitHub Releases](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) 读取正式版本号、文件名、大小和校验值，用户确认下载时会再查一次。
 
 [返回首页](../README.md)

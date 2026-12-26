@@ -385,6 +385,9 @@ public static partial class ActionExecutor
                     {
                         SubjectCard = target,
                         SourceCard = host,
+                        // Repair Mechanic and It Still Works repair this exact item,
+                        // even when another item caused its destruction.
+                        TargetCard = target,
                     });
                 engine.RecordCardInteraction("disable-count", host, host, broken.Count, "CardDisable");
                 Announce<TTriggerOnCardPerformedDestruction>(engine, host, broken);

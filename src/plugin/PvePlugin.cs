@@ -19,6 +19,7 @@ public sealed class PvePlugin : BaseUnityPlugin
     private PveTransport bridge;
     private SnapshotWriter writer;
     private RuntimePaths paths;
+    private ReleaseUpdates updates;
     private Key shortcut;
     private ConfigEntry<int> reportScale;
     private BaseUnityPlugin bpp;
@@ -58,6 +59,11 @@ public sealed class PvePlugin : BaseUnityPlugin
         reportScale=Config.Bind("Display","ReportScale",ReportSize.Default,
             new ConfigDescription("战报缩放百分比，点击标题栏的百分比恢复默认。Report size in percent.",
                 new AcceptableValueRange<int>(ReportSize.Min,ReportSize.Max)));
+        var auto=Config.Bind("Updates","CheckOnStartup",false,"游戏启动后检查一次正式版，仅提醒，不自动下载。");
+        var pending=Config.Bind("Updates","PendingVersion","","等待退出游戏后安装的版本。");
+        updates=new ReleaseUpdates(paths,auto.Value,Time.unscaledTime,pending.Value,
+                                   enabled => auto.Value=enabled, value => pending.Value=value);
+        if(pending.Value.Length!=0) pending.Value="";
         dockAt=Time.unscaledTime+2f;
         // Font creation uses Unity APIs and must run on the main thread. Do it
         // once during startup, before the first interactive game screen.
@@ -100,6 +106,7 @@ public sealed class PvePlugin : BaseUnityPlugin
             if(now>=dockAt)
             {
                 dockAt=now+.35f;
+                updates.Poll(hud,now);
                 if(!Available())
                 {
                     if(shown || session!=null) { Hide(); Release(); }
@@ -181,8 +188,10 @@ public sealed class PvePlugin : BaseUnityPlugin
     }
     private void EnsureHud()
     {
-        if(hud==null) hud=new PveHud(Toggle,Refresh,Select,shortcut.ToString(),reportScale.Value,
+        if(hud!=null) return;
+        hud=new PveHud(Toggle,Refresh,Select,shortcut.ToString(),reportScale.Value,
             value => reportScale.Value=value);
+        updates.Bind(hud);
     }
     private void Begin(JObject frame)
     {

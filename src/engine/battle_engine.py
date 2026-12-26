@@ -184,6 +184,45 @@ def request(state, layouts, enemies, warnings):
     return packet
 
 
+def add_training_target(packet, estimate):
+    """Give the output benchmark actual targets, without borrowing a monster's abilities."""
+    # Same profile for every candidate and seed. The day estimate uses level
+    # day+1, unlocking 6, 8, then 10 centered sockets. Include one passive,
+    # different cooldowns and sizes, and both weapon and non-weapon targets.
+    # The gear cycles without attacks or defenses. Its uses are real events
+    # for Tripwire, Iceberg and Trapping Pit. Slow, freeze and destruction
+    # affect the next use through the usual engine, not a fixed proc rate.
+    level = estimate["level"]
+    gear = [("Small", 4000, True), ("Medium", 7000, False), ("Small", 0, False)]
+    if level >= 3:
+        gear.extend([("Large", 9000, True), ("Small", 3000, False)])
+    if level == 2 or level >= 4:
+        gear.append(("Medium", 5000, True))
+    slot = max(0, 4 - level)
+    cards = []
+    for i, (size, cooldown, weapon) in enumerate(gear):
+        # Synthetic items live only in this request, outside the client's card
+        # table and random transformation pools. Never overwrite a real item.
+        uid = f"00000000-0000-4000-8000-baa0000000{i:02d}"
+        if uid in packet["templates"]:
+            raise ValueError("训练靶与已有物品编号冲突")
+        tier = dict(Attributes=dict(CooldownMax=cooldown, SellPrice=0, BuyPrice=0),
+                    AbilityIds=[], AuraIds=[], TooltipIds=[])
+        packet["templates"][uid] = {
+            "$type": "TCardItem", "Type": "Item", "Id": uid, "InternalName": f"Target {i}",
+            "Size": size, "StartingTier": "Bronze", "Tiers": {"Bronze": tier},
+            "Tags": ["Weapon"] if weapon else [], "HiddenTags": [], "Heroes": [],
+            "Abilities": {}, "Auras": {}, "Enchantments": {},
+        }
+        cards.append(dict(id=f"target-{i}", template=uid, type="Item", tier="Bronze", slot=slot))
+        slot += {"Small": 1, "Medium": 2, "Large": 3}[size]
+    target = dict(name="无防御目标", hp=estimate["hp"], attrs={}, hero="Common",
+                  monster=False, cards=cards)
+    # lineup_compare uses len(enemies) as the benchmark index. Keep that list intact.
+    packet["enemies"] = [*packet["enemies"], target]
+    return len(cards)
+
+
 _idle_lock = Lock()
 _idle = None
 _KEEP_WARM_SECONDS = 90

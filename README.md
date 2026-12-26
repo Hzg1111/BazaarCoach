@@ -2,14 +2,18 @@
 
 《大巴扎》局内插件，帮你估算打野胜率、优化站位。推荐阵容时也会考虑仓库里的牌。
 
-**[下载 BazaarCoach 2.1.3](https://github.com/Hzg1111/BazaarCoach/releases/download/v2.1.3/BazaarCoach-2.1.3-win-x64.zip)** · Windows 10 / 11 x64 · Steam 版
+**[下载 BazaarCoach 2.1.4](https://github.com/Hzg1111/BazaarCoach/releases/download/v2.1.4/BazaarCoach-2.1.4-win-x64.zip)** · Windows 10 / 11 x64 · Steam 版
+
+> **2.1.3 及更早版本的玩家，这次需要手动更新一次。**
+>
+> 退出游戏，解压上面的安装包，双击 `Install.cmd` 即可升级，无需先卸载。以后在局内按 **F9 → 更新 → 检查更新** 就能下载新版。
 
 <p>
   <img src="https://raw.githubusercontent.com/Hzg1111/BazaarCoach/main/docs/images/pve.png" width="48%" align="top" alt="野怪对战，比较三只野怪的模拟胜率">
   <img src="https://raw.githubusercontent.com/Hzg1111/BazaarCoach/main/docs/images/formation.png" width="48%" align="top" alt="站位优化，比较原位、仅换位和仓库换阵">
 </p>
 
-## 安装
+## 首次安装
 
 1. 先装好 [BazaarPlusPlus（BPP）](https://bazaarplusplus.com/tutorial)，然后退出游戏。
 2. 解压安装包，双击 `Install.cmd`。
@@ -20,6 +24,7 @@
 - **选野怪**　点选野怪，看换位前后的胜率。拿不准就点「复测 64 场」。
 - **调站位**　点带「荐」的方案，看换哪张牌、摆在哪一格。最左边是第 **0** 格。
 - **换牌后**　点「重新模拟」更新战报。
+- **更新提醒**　点战报顶部的「更新」，可开启「启动时检查更新」。有新版时双剑旁会亮起小圆点。点下载后，等面板显示「等待退出游戏」，再正常退出游戏，约 30 秒后重新启动。
 
 [常见问题与卸载](docs/usage.md) · [反馈问题](https://github.com/Hzg1111/BazaarCoach/issues/new?template=bug.yml) · [更新记录](CHANGELOG.md)
 
