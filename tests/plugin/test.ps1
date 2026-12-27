@@ -10,4 +10,11 @@ $refs = @(Get-ChildItem -LiteralPath (Join-Path $PSHOME 'ref') -Filter '*.dll' |
 $refs += [Newtonsoft.Json.Linq.JObject].Assembly.Location
 # pwsh bundles Newtonsoft.Json built for an older System.Runtime than its host.
 Add-Type -Path $sources -ReferencedAssemblies $refs -CompilerOptions '/nowarn:1701'
-[WriterTests]::Run()
+try {
+    [WriterTests]::Run()
+} catch {
+    # PowerShell normally hides the failing C# method and the Win32 error code.
+    $cause = $_.Exception.GetBaseException()
+    Write-Host ('Snapshot test failed (0x{0:X8}) {1}' -f $cause.HResult, $cause.ToString())
+    throw
+}

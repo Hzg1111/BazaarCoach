@@ -170,9 +170,8 @@ public static class WriterTests
 
     static T WithFileAccess<T>(Func<T> action, bool replacing = false)
     {
-        // The hosted Windows runner can hold a temporary file longer than
-        // one reader poll. Retry sharing violations only, never a failed
-        // integrity check. A missing committed file is still an error.
+        // Use the normal test timeout for transient Windows sharing/lock
+        // errors. Only a poll during replacement may retry a missing name.
         var wait = Stopwatch.StartNew();
         for (int i = 0; ; i++)
         {
@@ -180,24 +179,32 @@ public static class WriterTests
             {
                 return action();
             }
-            catch (IOException ex) when (wait.ElapsedMilliseconds < 250 &&
+            catch (IOException ex) when (wait.ElapsedMilliseconds < TimeoutMs &&
                    ((ex.HResult & 0xffff) == 32 || (ex.HResult & 0xffff) == 33 ||
                     (i < 2 && replacing && ex is FileNotFoundException)))
             {
-                Thread.Sleep(i < 2 ? 2 : 10);
+                Thread.Sleep(i < 2 ? 2 : i < 8 ? 10 : 25);
             }
         }
     }
 
-    static StreamReader Open(string file, bool replacing = false)
+    static FileStream Open(string file, bool replacing = false)
     {
-        return WithFileAccess(() => new StreamReader(new FileStream(
-            file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)), replacing);
+        return WithFileAccess(() => new FileStream(
+            file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete), replacing);
     }
 
-    static int Read(StreamReader reader)
+    static int Read(FileStream stream)
     {
-        var data = JObject.Parse(reader.ReadToEnd());
+        // A lock can also interrupt a read. Rewind the SAME handle, so the
+        // old-handle assertion cannot accidentally read a newer file by name.
+        string json = WithFileAccess(() =>
+        {
+            stream.Position = 0;
+            using var reader = new StreamReader(stream, leaveOpen: true);
+            return reader.ReadToEnd();
+        });
+        var data = JObject.Parse(json);
         int n = (int)data["frame"];
         Verify(data, n, Start + n, n + 1);
         Check((string)data["payload"] == new string((char)('A' + n % 26), 32768),
@@ -221,19 +228,25 @@ public static class WriterTests
                 frame["payload"] = new string((char)('A' + i % 26), 32768);
                 long ticket = writer.Post(frame, Start + i);
                 var timeout = Stopwatch.StartNew();
-                while (true)
+                int seen = i - 1;
+                while (writer.Published < ticket)
                 {
-                    if (i != 0 || File.Exists(file))
+                    string failure = writer.TakeError();
+                    Check(failure == null, $"Snapshot writer failed at frame {i}: {failure}");
+                    Check(timeout.ElapsedMilliseconds < TimeoutMs, $"Frame {i} was not published");
+                    if (i > 0 && seen < i)
                     {
-                        using var current = Open(file, i > 0 && writer.Published < ticket);
-                        int value = Read(current);
+                        using var current = Open(file, replacing: true);
+                        seen = Read(current);
                         reads++;
-                        if (value == i) break;
-                        Check(value == i - 1, "File contents regressed");
+                        Check(seen == i - 1 || seen == i, $"Unexpected frame {seen} during replacement {i}");
                     }
-                    Check(timeout.ElapsedMilliseconds < TimeoutMs, "No new atomic file");
-                    Thread.Sleep(1);
+                    if (writer.Published < ticket) Thread.Sleep(1);
                 }
+                // Like the game, require a fresh open after the writer's publication barrier.
+                using (var committed = Open(file))
+                    Check(Read(committed) == i, $"Published frame {i} was not readable");
+                reads++;
                 if (previous != null)
                     Check(Read(previous) == i - 1, "Open file was overwritten in place");
             }
@@ -247,8 +260,15 @@ public static class WriterTests
         finally
         {
             writer.Stop(TimeoutMs);
-            WithFileAccess(() => { File.Delete(file); return true; });
-            if (Directory.Exists(dir)) Directory.Delete(dir, false);
+            WithFileAccess(() =>
+            {
+                File.Delete(file);
+                // A failed rename can leave this behind. Keep the original
+                // assertion visible instead of failing on a nonempty folder.
+                File.Delete(file + ".tmp");
+                if (Directory.Exists(dir)) Directory.Delete(dir, false);
+                return true;
+            });
         }
     }
 
