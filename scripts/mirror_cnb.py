@@ -47,6 +47,7 @@ def request(url, *, form=None, token=None, upload=None, limit=4 * 1024 * 1024):
     if token:
         if urlsplit(url).netloc != "api.cnb.cool" or upload is not None:
             raise ValueError("Invalid CNB API address")
+        req.add_header("Accept", "application/vnd.cnb.api+json")
         req.add_unredirected_header("Authorization", "Bearer " + token)
     handler = NoRedirect() if token or req.get_method() != "GET" else Downloads()
     with build_opener(handler).open(req, timeout=120) as response:
@@ -94,6 +95,7 @@ def stable(api, token, branch):
     except HTTPError as exc:
         if exc.code != 404:
             raise
+        print("Creating CNB stable release", flush=True)
         data = json.loads(request(api, token=token, form=dict(
             tag_name="stable", target_commitish=branch, draft=False, prerelease=False,
             make_latest="false", name="BazaarCoach · Windows")))
@@ -104,6 +106,7 @@ def stable(api, token, branch):
 
 
 def upload(api, token, name, payload):
+    print("Requesting CNB upload for", name, flush=True)
     form = dict(asset_name=name, size=len(payload), overwrite=name == "latest.json", ttl=0)
     ticket = json.loads(request(api + "/asset-upload-url", token=token, form=form))
     confirm = urljoin(CNB, ticket["verify_url"])
@@ -111,7 +114,9 @@ def upload(api, token, name, payload):
             not unquote(confirm).lower().startswith(api.lower() + "/asset-upload-confirmation/")):
         raise ValueError("Unexpected confirmation URL")
     # The signed PUT and the authenticated confirmation are separate requests.
+    print("Sending asset to storage", flush=True)
     request(ticket["upload_url"], upload=payload)
+    print("Confirming CNB upload", flush=True)
     request(confirm, token=token, form={})
 
 
@@ -124,6 +129,7 @@ def sync(repo, token, branch):
     api = f"{CNB}/{repo}/-/releases"
     public = f"https://cnb.cool/{repo}/-/releases/download/stable/"
     name, url, info = latest()
+    print("Looking up CNB stable release", flush=True)
     release = stable(api, token, branch)
     target = api + "/" + str(release["id"])
     names = {asset["name"] for asset in release.get("assets") or []}

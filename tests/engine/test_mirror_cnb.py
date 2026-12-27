@@ -48,6 +48,8 @@ class MirrorTests(unittest.TestCase):
         url = req.full_url
         self.assertEqual(req.get_header("Authorization"),
                          "Bearer " + TOKEN if url.startswith(API) else None)
+        self.assertEqual(req.get_header("Accept"),
+                         "application/vnd.cnb.api+json" if url.startswith(API) else None)
         self.events.append(url)
         status = 200
         if url == mirror.LATEST:
