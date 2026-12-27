@@ -11,6 +11,7 @@ internal sealed class CoachFace : MaskableGraphic, IPointerClickHandler,
     internal float Radius;
     internal bool Blades, Medallion;
     internal Action Click;
+    internal Action<bool> Inspect;
     internal Action<Vector2> Drag;
     private bool over, down;
 
@@ -22,8 +23,8 @@ internal sealed class CoachFace : MaskableGraphic, IPointerClickHandler,
     {
         if (Drag != null && e.button == PointerEventData.InputButton.Left) Drag(e.delta);
     }
-    public void OnPointerEnter(PointerEventData e) { over = true; if (Click != null) SetVerticesDirty(); }
-    public void OnPointerExit(PointerEventData e) { over = down = false; if (Click != null) SetVerticesDirty(); }
+    public void OnPointerEnter(PointerEventData e) { over = true; if (Click != null) SetVerticesDirty(); Inspect?.Invoke(true); }
+    public void OnPointerExit(PointerEventData e) { over = down = false; if (Click != null) SetVerticesDirty(); Inspect?.Invoke(false); }
     public void OnPointerDown(PointerEventData e) { down = true; if (Click != null) SetVerticesDirty(); }
     public void OnPointerUp(PointerEventData e) { down = false; if (Click != null) SetVerticesDirty(); }
     protected override void OnDisable() { over = down = false; base.OnDisable(); }
@@ -125,7 +126,7 @@ internal sealed class CoachFace : MaskableGraphic, IPointerClickHandler,
     }
 }
 
-internal sealed class PveHud
+internal sealed partial class PveHud
 {
     internal static readonly Color32 Gold = C(0xDBA84C), Light = C(0xFFC759);
     private static readonly Color32 Panel = C(0x17120D), Base = C(0x0E0A07),
@@ -274,7 +275,7 @@ internal sealed class PveHud
     // hierarchy inactive until a real opening, including the early-hotkey case.
     private int stage;
     private PveView pendingOpen;
-    internal bool Prepared { get { return stage>=20; } }
+    internal bool Prepared { get { return stage>=27; } }
     internal int Stage { get { return stage; } }
 
     internal void PrepareStep()
@@ -306,6 +307,9 @@ internal sealed class PveHud
             case 17: BuildTierMenu(); break;
             case 18: for(int i=0;i<3;i++) BuildTierOption(i); break;
             case 19: for(int i=3;i<tierOptions.Length;i++) BuildTierOption(i); break;
+            case 20: BuildComparison(); break;
+            case 21: case 22: case 23: case 24: case 25: case 26:
+                BuildCells(stage-21); break;
             default: return;
         }
         ++stage;
@@ -781,7 +785,7 @@ internal sealed class PveHud
         bars[i].rectTransform.sizeDelta=new Vector2(53*share,2);
     }
 
-    private string Description(PveView v,bool ready)
+    private string Description(PveView v,bool ready,bool visual)
     {
         var r=v.Current;
         advice.color=Body;
@@ -795,20 +799,22 @@ internal sealed class PveHud
         {
             advice.color=Orange;
             advice.text="调整前战报 · "+r.Name;
-            return r.Board;
+            return visual && !expanded?"":r.Board;
         }
         if(v.IsFormation)
         {
+            string origin=visual?"":"   从左端格 0 起";
             if(v.Adjusting)
             {
-                advice.text=r.Name+"   从左端格 0 起";
-                return Append(r.Moves,r.Board);
+                advice.text=r.Name+origin;
+                return visual && !expanded?"":Append(r.Moves,r.Board);
             }
             bool valid=r.Damage>=0 && r.Samples>0;
-            advice.text=valid?r.Name+(r.Recommended?" · 推荐":" · 仅对照")+"   从左端格 0 起":r.Name+" · "+r.Metric;
+            advice.text=valid?r.Name+(r.Recommended?" · 推荐":" · 仅对照")+origin:r.Name+" · "+r.Metric;
+            if(visual && !r.Layout.Changed && r.Recommended) advice.text="保留原位 · 无需换牌";
             if(valid && r.Recommended && !expanded && !v.Projection && !String.IsNullOrEmpty(r.Gain))
                 advice.text=r.Name+" · "+r.Gain;
-            if(valid) text=Append(r.Moves,r.Board);
+            if(valid && (!visual || expanded)) text=Append(r.Moves,r.Board);
             if(expanded || !valid || (!r.Recommended && r.Explain)) text=Append(text,r.Reason);
             if(expanded && v.HasCurve)
             {
@@ -830,8 +836,8 @@ internal sealed class PveHud
             {
                 advice.color=r.Better?Green:r.Win==0?Orange:Body;
                 advice.text="原位 "+r.Wins+"/"+r.Samples+" 胜  ·  "+
-                    (r.Better?"建议从左端格 0 起摆放":r.Win==0?"原位未获胜":"保留原位");
-                if(r.Better) text=r.Board;
+                    (r.Better?(visual?"按下方方案调整":"建议从左端格 0 起摆放"):r.Win==0?"原位未获胜":"保留原位");
+                if(r.Better && (!visual || expanded)) text=r.Board;
             }
             if(expanded || r.Win<=0 || r.Explain)
                 text=Append(text,r.Reason);
@@ -911,7 +917,8 @@ internal sealed class PveHud
             advice.rectTransform.anchoredPosition=new Vector2(15,-y);
             advice.rectTransform.sizeDelta=new Vector2(adjustable?206:276,26);
             footer=y+32;
-            string lines=Description(v,ready);
+            bool visual=PaintComparison(v,ready,ref footer);
+            string lines=Description(v,ready,visual);
             if(adjustable && !graphHidden) footer=PaintGraph(v,footer);
             if(!String.IsNullOrEmpty(lines)) footer+=ReadBoard(lines,footer)+6;
             else if(reader!=null) reader.gameObject.SetActive(false);

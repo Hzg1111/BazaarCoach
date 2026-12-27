@@ -20,6 +20,7 @@ internal sealed class PveView
         internal double Damage, Seconds;
         internal int Kills;
         internal string Metric, Moves, Gain;
+        internal BoardLayout Layout;
         internal bool Better { get { return Win >= 0 && Best > Win && Board.Length > 0; } }
         internal string Rate(bool recommended)
         {
@@ -125,6 +126,7 @@ internal sealed class PveView
                 int n = (int?)item["index"] ?? 0;
                 if (n < 1 || n > 3 || Rows[n-1] != null) continue;
                 Rows[n-1] = new Row {
+                    Layout = BoardLayout.Read(item["layout"] as JArray, packet),
                     Curve = IsFormation ? ReadCurve(item["curve"] as JArray) : null,
                     Number = n, Name = Clean(item["name"]), Health = (int?)item["hp"] ?? 0,
                     Samples = (int?)item["samples"] ?? Samples, Wins = (int?)item["wins"] ?? -1,

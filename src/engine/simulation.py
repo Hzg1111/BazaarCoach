@@ -1,5 +1,5 @@
 """Rank legal boards using paired randomized battles, then re-test on fresh seeds."""
-from collections import defaultdict
+from collections import Counter, defaultdict
 import math
 import time
 
@@ -128,21 +128,40 @@ def _report(enemy, rows, labels):
                 recommended=recommendation, reason=reason, reasonCode=code)
 
 
-def _item_names(state, layouts):
+def _board_items(state, layouts):
     ids = {i for board in layouts for i,_ in board}
-    names = {}
+    items = {}
     # Stable source order for bench/bring-in lists, independent of snapshot
     # enumeration and of the order in which the candidate fields the cards.
     cards = [c for c in state["cards"] if c.get("id") in ids]
-    for card in sorted(cards, key=lambda c: (c.get("section") == "Stash", placements._slot(c) or 0)):
+    cards.sort(key=lambda c: (c.get("section") == "Stash", placements._slot(c) or 0))
+    for i, card in enumerate(cards, 1):
         name = client_text.lookup(card).get("name") or card["name"]
-        names[card["id"]] = name
-    duplicates = {n for n in names.values() if list(names.values()).count(n)>1}
-    for c in state["cards"]:
-        if names.get(c.get("id")) in duplicates:
+        items[card["id"]] = dict(id=i, name=name, width=placements._width(card),
+                                 source=placements._slot(card), tier=card.get("tier"),
+                                 enchant=card.get("enchant"))
+    names = {k: v["name"] for k,v in items.items()}
+    counts = Counter(names.values())
+    for c in cards:
+        if counts[names[c["id"]]] > 1:
             area = "仓" if c.get("section") == "Stash" else "场"
             names[c["id"]] += f"({area}{str(c.get('socket')).split('_')[-1]})"
-    return names
+    return names, items
+
+
+def _display_layouts(boards, items, comparison, reports):
+    """Join by instance before discarding private IDs. Only materialize finalists."""
+    indices = {0}
+    for group in comparison.get("groups", ()):
+        indices.update(group[k]["id"] for k in ("fast", "best") if group.get(k))
+    indices.update(r["recommended"] for r in reports if r.get("recommended") is not None)
+    original = dict(boards[0])
+    layouts = {}
+    for i in sorted(indices):
+        target = dict(boards[i])
+        layouts[i] = [{**item, "from": original.get(k, -1), "to": target.get(k, -1)}
+                      for k, item in items.items() if k in original or k in target]
+    return layouts
 
 
 def _review_boards(state, search):
@@ -215,7 +234,7 @@ def simulate(state, *, limit=24, samples=16, seed=41813, timeout=80,
             card = by_id[selected[enemy["index"]-1]]
             enemy["zh"] = client_text.lookup(card).get("name")
         enemies.sort(key=lambda e: e["index"] != 3)
-    names = _item_names(state, boards)
+    names, items_by_id = _board_items(state, boards)
     families = _families(state, boards, search.get("outputs"))
     labels = [" ".join(f"{pos}·{names[k]}" for k, pos in board) or "空场" for board in boards]
     # Only the formation report needs a neutral target. Avoid benchmarking
@@ -303,6 +322,8 @@ def simulate(state, *, limit=24, samples=16, seed=41813, timeout=80,
                 warnings.append("部分复测结果受未覆盖机制影响")
     result = dict(mode=pool["mode"], tested=len(boards), limit=limit, rosters=len({r for r, _ in families}),
                 total=search["total"], exhaustive=search["exhaustive"],
+                boardStart=search["low"], boardEnd=search["high"],
+                layouts=_display_layouts(boards, items_by_id, compare, reports),
                 probe=probe, samples=samples, seed=seed, damage=estimate, comparison=compare,
                 reports=reports, warnings=list(dict.fromkeys(warnings)),
                 elapsed=round(time.monotonic()-start, 3))

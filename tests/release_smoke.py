@@ -105,6 +105,11 @@ def simulate(game, tmp, mode):
                 else:
                     need(any(r["recommended"] and r["board"] for r in msg["rows"]) and
                          all(r["win"] < 0 and r["damage"] >= 0 for r in msg["rows"]), msg)
+                    need(0 <= msg["boardStart"] <= msg["boardEnd"] <= 9, "Missing board bounds")
+                    for row in msg["rows"]:
+                        if row["board"]:
+                            need(row.get("layout") and all(c["short"] and 1 <= c["width"] <= 3
+                                 for c in row["layout"]), "Missing layout in installed plugin")
                     curves = [r["curve"] for r in msg["rows"]]
                     need(all(len(c) == 121 and c == sorted(c) and c[-1] > 0 for c in curves), "Incomplete chart")
                     targets = [3000, msg["basisHp"], 3000, 3250, 5000, msg["basisHp"]]
@@ -179,6 +184,9 @@ def run(client, package, tmp):
     need(packaged.stat().st_mtime_ns == archive_time and digest(target) == digest(packaged),
          "Installer changed the source DLL or installed different bytes")
     setup("Check")
+    repo = (bep/"BazaarCoach/engine/cnb_repo.txt").read_text("utf-8-sig").strip()
+    need(repo == (Path(__file__).resolve().parents[1]/"src/engine/cnb_repo.txt").read_text("utf-8-sig").strip(),
+         "Packaged update mirror does not match the build")
     for mode in ("pve", "formation"):
         simulate(game, tmp, mode)
     setup("Uninstall")

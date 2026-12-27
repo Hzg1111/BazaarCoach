@@ -3,7 +3,7 @@ param([string]$Python = 'python.exe')
 $ErrorActionPreference = 'Stop'
 $executable = (Get-Command -Name $Python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 $src = Join-Path $PSScriptRoot '..\..\src\plugin'
-$files = @('BoardPages','DamageChart','PveHud','PveView','PvePlugin','ReportPage','ReportSize','RuntimePaths','ReleaseUpdates') | ForEach-Object { Join-Path $src "$_.cs" }
+$files = @('BoardPages','BoardLayout','BoardComparison','DamageChart','PveHud','PveView','PvePlugin','ReportPage','ReportSize','RuntimePaths','ReleaseUpdates') | ForEach-Object { Join-Path $src "$_.cs" }
 $files += Join-Path $PSScriptRoot 'HudStubs.cs'
 $files += Join-Path $PSScriptRoot 'HudPluginStubs.cs'
 $files += Join-Path $PSScriptRoot 'HudPreparationTests.cs'
@@ -28,7 +28,8 @@ def wait_for_hud(name):
         time.sleep(.01)
 
 if len(sys.argv) == 2:
-    print(json.dumps(dict(status="available", version="99.1.0", sha="a"*64, size=4194304)))
+    # This manifest comes from CNB, but the download starts on GitHub.
+    print(json.dumps(dict(status="available", source="cnb", version="99.1.0", sha="a"*64, size=4194304)))
 elif not Path("retry").exists():
     Path("retry").touch()
     print(json.dumps(dict(status="download_error")))

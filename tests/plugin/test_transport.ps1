@@ -9,6 +9,7 @@ $sources = @(
     (Join-Path $PSScriptRoot '..\..\src\plugin\PveView.cs')
     (Join-Path $PSScriptRoot '..\..\src\plugin\ReportPage.cs')
     (Join-Path $PSScriptRoot '..\..\src\plugin\BoardPages.cs')
+    (Join-Path $PSScriptRoot '..\..\src\plugin\BoardLayout.cs')
     (Join-Path $PSScriptRoot 'PveTransportTests.cs')
 )
 $refs = @(Get-ChildItem -LiteralPath (Join-Path $PSHOME 'ref') -Filter '*.dll' |

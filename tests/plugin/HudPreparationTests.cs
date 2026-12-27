@@ -122,6 +122,7 @@ public static class HudPreparationTests
             Check(auto,"Startup preference lost");
             button.Click(); button.Click();
             AwaitStatus(client,hud,"发现新版 v99.1.0");
+            Check(Field<Text>(hud,"updateStatus").text.Contains("版本信息来自 国内 CNB"),"Wrong manifest source");
             Check(label.text.Contains("下载") && File.ReadAllLines(events).Length==1,"Manual check duplicated");
             button.Click(); button.Click();
             AwaitStatus(client,hud,"下载或准备安装失败");
@@ -137,16 +138,18 @@ public static class HudPreparationTests
                   !button.raycastTarget && pending==null,"Missing midpoint or early install");
             File.WriteAllText(Path.Combine(paths.Engine,"half"),"");
             AwaitStatus(client,hud,"正在连接下载源");
-            Check(status.text.Contains("CNB") && fill.sizeDelta.x==0,"Previous source progress survived");
+            Check(status.text.Contains("国内 CNB") && status.text.Contains("已切换") &&
+                  fill.sizeDelta.x==0,"Previous source progress survived");
             File.WriteAllText(Path.Combine(paths.Engine,"restarted"),"");
             AwaitStatus(client,hud,"25%");
-            Check(status.text.Contains("CNB") && status.text.Contains("1.0 / 4.0 MB") &&
+            Check(status.text.Contains("已切换至 国内 CNB") && status.text.Contains("1.0 / 4.0 MB") &&
                   fill.sizeDelta.x==83.5f, "Wrong progress for replacement source");
             File.WriteAllText(Path.Combine(paths.Engine,"quarter"),"");
             AwaitStatus(client,hud,"正在校验");
             Check(fill.sizeDelta.x==334 && pending==null,"Install queued before verification");
             File.WriteAllText(Path.Combine(paths.Engine,"verified"),"");
             AwaitStatus(client,hud,"已下载并校验");
+            Check(status.text.Contains("国内 CNB"),"Completed update lost the actual route");
             Check(!button.raycastTarget && !track.gameObject.activeSelf &&
                   pending=="99.1.0" && label.text=="等待退出游戏","Queue not persisted");
             var lines=File.ReadAllLines(events);
@@ -448,6 +451,72 @@ public static class HudPreparationTests
         Check(GameObject.Total==count,"Zoom created controls");
         hud.Dispose();
     }
+    private static void CheckComparison()
+    {
+        var hud=Create();
+        while(!hud.Prepared) Step(hud);
+        int total=GameObject.Total;
+        var view=new PveView();
+        var report=JObject.Parse(@"{'key':'fish','mode':'formation','status':'ready','samples':16,
+          'boardStart':2,'boardEnd':7,'rows':[{'index':1,'name':'原位','damage':300,'board':'2·食人鱼',
+          'layout':[{'id':1,'name':'食人鱼','short':'食人鱼','width':1,'from':2,'to':2}]},
+          {'index':2,'name':'仅换位','damage':332,'board':'3·武士刀 5·钢琴 7·食人鱼','recommended':true,
+          'layout':[{'id':1,'name':'食人鱼','short':'食人鱼','width':1,'from':2,'to':7},
+                    {'id':2,'name':'武士刀','short':'武士刀','width':2,'from':3,'to':3},
+                    {'id':3,'name':'钢琴','short':'钢琴','width':2,'from':5,'to':5},
+                    {'id':4,'name':'斧头','short':'斧头','width':1,'from':7,'to':2}]},
+          {'index':3,'name':'仓库换阵','damage':330,'board':'5·食人鱼','layout':[
+                    {'id':1,'name':'食人鱼','short':'金食人鱼','tier':'金','width':1,'from':2,'to':-1},
+                    {'id':5,'name':'食人鱼','short':'铜食人鱼','tier':'铜','width':1,'from':-1,'to':5,'source':8}]}]}");
+        view.Receive(report); hud.Open(view);
+        var tiles=Field<CoachFace[]>(hud,"tiles");
+        var dirs=Field<Text[]>(hud,"directions");
+        var hint=Field<Text>(hud,"moveHint");
+        var shown=Field<RectTransform>(hud,"comparison").gameObject;
+        var proposed=Field<Text>(hud,"proposedLabel");
+        Check(view.Selected==1 && proposed.text=="推荐" && hint.text.Contains("互换") &&
+              dirs[7].text=="2→7" && dirs[2].text=="7→2","Swap label or direction");
+        Check(!tiles[0].gameObject.activeSelf && !tiles[18].gameObject.activeSelf &&
+              !tiles[4].gameObject.activeSelf && tiles[13].rectTransform.sizeDelta.x==60 &&
+              !dirs[3].gameObject.activeSelf,"Locked slots, double width or static item");
+        tiles[2].OnPointerEnter(null);
+        Check(hint.text.Contains("食人鱼") && tiles[17].Edge.g==PveHud.Light.g &&
+              tiles[12].Edge.g!=PveHud.Light.g,"Did not highlight exactly the same copy");
+        tiles[2].OnPointerExit(null);
+        Check(hint.text.Contains("互换"),"Lost default hint");
+        Field<CoachFace>(hud,"details").Click();
+        Check(VisibleBoard(hud).Contains("钢琴"),"Full board hidden in details");
+        Field<CoachFace>(hud,"details").Click();
+        view.Selected=2; hud.Paint(view);
+        Check(proposed.text=="方案" && hint.text.Contains("收起 金食人鱼") && hint.text.Contains("换入 铜食人鱼") &&
+              dirs[5].text=="换入" && !tiles[12].raycastTarget && tiles[15].raycastTarget,
+              "Stash swap or blank cell");
+        tiles[15].OnPointerEnter(null);
+        Check(hint.text.Contains("仓库8 → 5"),"Missing stash source");
+        view.Selected=0; hud.Paint(view);
+        Check(!proposed.gameObject.activeSelf && !tiles[15].gameObject.activeSelf &&
+              hint.text.Contains("悬停"),"Unchanged row retained previous result");
+        view.Selected=1;
+        report["stale"]=true; view.Receive(report); hud.Paint(view);
+        Check(shown.activeInHierarchy && proposed.text=="方案" &&
+              Field<Text>(hud,"originalLabel").text=="旧位" && dirs[7].text=="2→7" &&
+              Field<Text>(hud,"advice").text.StartsWith("调整前战报"),
+              "A partial move hid the measured plan or presented it as current");
+        report["stale"]=false;
+        var row=report["rows"][1];
+        row["layout"][0]["to"]=4;
+        view.Receive(report); hud.Paint(view);
+        Check(view.Current.Layout==null && !shown.activeInHierarchy && VisibleBoard(hud).Contains("钢琴"),
+              "Overlapping board did not fall back to text");
+        row["layout"][0]["to"]=7;
+        report["mode"]="pve"; report["key"]="pve";
+        row["best"]=93; row["win"]=68;
+        view.Receive(report); view.Selected=1; hud.Paint(view);
+        Check(shown.activeInHierarchy && proposed.text=="推荐","Monster plan missing");
+        row["best"]=68; view.Receive(report); hud.Paint(view);
+        Check(!shown.activeInHierarchy && GameObject.Total==total,"PvE tie gave advice or allocated controls");
+        hud.Dispose();
+    }
     private static void CheckTiers()
     {
         int calls=0, saved=0;
@@ -532,6 +601,7 @@ public static class HudPreparationTests
         CheckStructuredMessages();
         CheckReopen();
         CheckChartWindow();
+        CheckComparison();
         CheckTiers();
         Console.WriteLine("PASS: "+stages+" stages, early open and cancellation, update controls, no new controls on open");
     }

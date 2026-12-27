@@ -5,6 +5,7 @@ argument instead moves the HP threshold on the cached report. Quit with
 "stop". There is no command path back to the game, model or network.
 """
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from hashlib import blake2s
@@ -29,6 +30,11 @@ import simulation
 
 
 _LIMITS = {f"limit={n}": n for n in (24, 64, 128, 256, 512)}
+_TIERS = {"Bronze": "铜", "Silver": "银", "Gold": "金", "Diamond": "钻", "Legendary": "传"}
+_ENCHANTS = {"Deadly": "致命", "Fiery": "烈焰", "Golden": "黄金", "Heavy": "沉重",
+             "Icy": "冰冻", "Mossy": "苔藓", "Obsidian": "黑曜石", "Radiant": "光耀",
+             "Restorative": "恢复", "Shielded": "护盾", "Shiny": "闪亮", "Toxic": "剧毒",
+             "Turbo": "加速", "None": "", None: ""}
 
 
 def _idle():
@@ -40,7 +46,41 @@ def _idle():
 def _counts(result):
     """A search cap, distinct layouts and distinct sets of cards can all differ."""
     return dict(limit=result.get("limit", 0), tested=result["tested"],
+                boardStart=result.get("boardStart", 0), boardEnd=result.get("boardEnd", 9),
                 rosters=result.get("rosters", result["tested"]))
+
+
+def _short(name, size):
+    text = "".join(name.split())
+    if len(text) <= size or text.isascii():
+        return text[:size]
+    return text[:size//2] + text[-(size-size//2):]
+
+
+def _layout(result, pick):
+    """A single list describes both boards. Missing cells are empty, -1 is stash."""
+    cards = []
+    for item in result.get("layouts", {}).get(pick["id"], ()):
+        cards.append(dict(item, short=_short(item["name"], 4),
+                          tier=_TIERS.get(item["tier"], ""),
+                          enchant=_ENCHANTS.get(item["enchant"], item["enchant"])))
+    names = Counter(c["short"] for c in cards)
+    tiers = Counter((c["short"], c["tier"]) for c in cards)
+    enchants = Counter((c["short"], c["enchant"]) for c in cards)
+    for card in cards:
+        name, tier, enchant = card["short"], card["tier"], card["enchant"]
+        if names[name] == 1:
+            continue
+        if tier and tiers[name, tier] == 1:
+            card["short"] = tier + _short(name, 3)
+        elif enchant and enchants[name, enchant] == 1:
+            card["short"] = enchant[0] + _short(name, 3)
+        else:
+            # Identical copies can move independently. Keep the original socket
+            # on both labels so a swap is visible even when the names match.
+            suffix = ("仓" if card["from"] < 0 else "") + str(card["source"])
+            card["short"] = _short(name, 4-len(suffix)) + suffix
+    return cards
 
 
 def _read_frame_file(read):
@@ -261,7 +301,8 @@ def _formation_summary(info, result, selected=None):
                 parts.append("提升不够稳定，保留原位")
         moves = "  →  ".join(label + " " + "、".join(pick[k])
                               for k, label in (("off", "下"), ("on", "上")) if pick.get(k))
-        row.update(board=pick["board"], moves=moves, metric=metric, reason=" · ".join(parts),
+        row.update(board=pick["board"], layout=_layout(result, pick),
+                   moves=moves, metric=metric, reason=" · ".join(parts),
                    samples=samples, kills=kills, seconds=seconds if kills else -1, damage=dealt)
     # On ties keep the current position, then prefer moving to swapping items.
     leader = max(candidates, key=lambda i: output(candidates[i]))
@@ -335,10 +376,12 @@ def _summary(info, result):
         if not chosen or not _usable(chosen):
             row["reasonCode"] = "unverified"
             row["reason"] = "推荐结果未核实，暂不建议调整"
-        elif chosen["id"]:
-            row.update(best=chosen["win_pct"], board=chosen["board"])
-        elif not any(r.get("wins") for r in results.values() if _usable(r)):
-            row["reason"] = "有效复测未见胜局，风险高"
+        else:
+            row["layout"] = _layout(result, chosen)
+            if chosen["id"]:
+                row.update(best=chosen["win_pct"], board=chosen["board"])
+            elif not any(r.get("wins") for r in results.values() if _usable(r)):
+                row["reason"] = "有效复测未见胜局，风险高"
     warnings = result.get("warnings") or []
     return dict(info, status="ready", rows=rows, samples=result["samples"], showMessage=bool(warnings),
                 message=" · ".join(warnings)[:125] or "模拟完成", **_counts(result))

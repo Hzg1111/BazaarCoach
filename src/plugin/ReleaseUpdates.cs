@@ -90,6 +90,7 @@ internal sealed class ReleaseUpdates
     {
         var elapsed = Stopwatch.StartNew();
         JObject final = null;
+        string firstSource = null, activeSource = null;
         while (true)
         {
             int left = timeoutMs - (int)elapsed.ElapsedMilliseconds;
@@ -99,8 +100,21 @@ internal sealed class ReleaseUpdates
             if (read.Result == null) break;
             if (final != null) continue;
             var line = JObject.Parse(read.Result);
-            if ((string)line["status"] == "progress") Interlocked.Exchange(ref result, line);
-            else final = line;
+            if ((string)line["status"] == "progress")
+            {
+                // A failed connection and the first bytes from the other source
+                // can both arrive between polls. Keep the switch visible.
+                activeSource = (string)line["source"];
+                if (firstSource == null) firstSource = activeSource;
+                if (activeSource != firstSource) line["switched"] = true;
+                Interlocked.Exchange(ref result, line);
+            }
+            else
+            {
+                // The manifest and the verified ZIP may come from different hosts.
+                if (activeSource != null) line["source"] = activeSource;
+                final = line;
+            }
         }
         if (!proc.WaitForExit(Math.Max(0,timeoutMs-(int)elapsed.ElapsedMilliseconds)))
             throw new TimeoutException();
@@ -113,7 +127,7 @@ internal sealed class ReleaseUpdates
         switch (reply["source"]?.ToString())
         {
             case "github": return "GitHub";
-            case "cnb": return "CNB";
+            case "cnb": return "国内 CNB";
             default: return "";
         }
     }
@@ -128,20 +142,22 @@ internal sealed class ReleaseUpdates
         if (version == null) return;
         string source = SourceName(reply);
         string suffix = source.Length == 0 ? "" : "  ·  " + source;
+        bool switched = (bool?)reply["switched"] == true;
         switch (reply["phase"]?.ToString())
         {
             case "connecting":
                 progress = 0f;
-                message = "正在连接下载源" + suffix + "\n准备下载 v" + version;
+                message = "正在连接下载源" + suffix +
+                    (switched ? "\n已切换线路，重新下载 v" : "\n准备下载 v") + version;
                 break;
             case "downloading":
                 long received, size;
                 if (!long.TryParse(reply["received"]?.ToString(), out received) ||
                     !long.TryParse(reply["size"]?.ToString(), out size) ||
                     size <= 0 || received < 0 || received > size) return;
-                progress = (float)((double)received / size);
-                int percent = received == size ? 100 : (int)(100.0 * received / size);
-                message = "正在下载 v" + version + suffix + "\n" +
+                progress = Math.Min(.99f, (float)((double)received / size));
+                int percent = Math.Min(99, (int)(100.0 * received / size));
+                message = (switched ? "已切换至 " + source + "  ·  重新下载" : "正在下载 v" + version + suffix) + "\n" +
                     Megabytes(received) + " / " + Megabytes(size) + " MB  ·  " + percent + "%";
                 break;
             case "verifying":
@@ -162,13 +178,15 @@ internal sealed class ReleaseUpdates
             return;
         }
         string previous = version;
+        string source = SourceName(reply);
         progress = -1f;
         busy = false;
         dirty = true;
-        if (previous != null && (status == "download_error" || status == "offline"))
+        if (previous != null && (status == "download_error" || status == "offline" || status == "limited"))
         {
             retry = true;
-            message = "下载或准备安装失败。\n请检查网络和磁盘空间后重试。";
+            message = status == "limited" ? "下载请求受限，请稍后重试。" :
+                "下载或准备安装失败。\n请检查网络和磁盘空间后重试。";
             return;
         }
         version = sha = null;
@@ -185,14 +203,15 @@ internal sealed class ReleaseUpdates
                     !Regex.IsMatch(hash, @"\A[0-9a-f]{64}\z")) goto case "invalid";
                 version = candidate;
                 sha = hash;
-                message = "发现新版 v" + version + "  ·  " + Megabytes(size) +
-                    " MB\n现在下载，退出游戏后安装。";
+                message = "发现新版 v" + version + "  ·  " + Megabytes(size) + " MB\n" +
+                    (source.Length == 0 ? "" : "版本信息来自 " + source + "，") + "下载时自动选源。";
                 break;
             case "current": message = "暂无更新。"; break;
             case "queued":
                 if (previous == null) goto case "invalid";
                 queued = true;
-                message = "v" + previous + " 已下载并校验。\n退出游戏后请等约 30 秒再启动。";
+                message = "v" + previous + " 已下载并校验" + (source.Length == 0 ? "" : "  ·  " + source) +
+                    "\n退出游戏后请等约 30 秒再启动。";
                 savePending(previous);
                 break;
             case "limited": message = "检查次数过多，请稍后重试。"; break;
