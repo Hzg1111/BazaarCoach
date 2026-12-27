@@ -21,9 +21,10 @@ USER_FILES = ("Install.cmd", "Uninstall.cmd", "Check.cmd", "setup.ps1")
 DOCUMENTS = ("README.md", "CHANGELOG.md", "LICENSE", "THIRD-PARTY.md", "VERSION")
 # No recursive copy of the checkout, game folder, or user profile.
 SOURCE = (*DOCUMENTS, ".gitignore", ".gitattributes", "docs/*.md",
-          "scripts/release.py", "scripts/build.ps1", "scripts/runtimes.lock.json",
+          "scripts/release.py", "scripts/mirror_cnb.py", "scripts/build.ps1", "scripts/runtimes.lock.json",
           *("scripts/installer/" + name for name in USER_FILES),
-          "src/plugin/*.cs", "src/engine/*.py", "src/engine/install_update.ps1", "src/engine/battle/*.cs",
+          "src/plugin/*.cs", "src/engine/*.py", "src/engine/cnb_repo.txt",
+          "src/engine/install_update.ps1", "src/engine/battle/*.cs",
           "vendor/AlphaBazaar/LICENSE", "vendor/AlphaBazaar/bridge/sandbox/*/*.cs",
           "tests/engine/*.py", "tests/plugin/*.ps1", "tests/plugin/*.cs", "tests/*.py",
           ".github/workflows/*.yml", ".github/ISSUE_TEMPLATE/*.yml")
@@ -128,6 +129,7 @@ def stage(game, cache, tmp):
     copy(tmp / "bin/CoachBattle.dll", app / "engine/battle/CoachBattle.dll")
     for path in sorted((ROOT / "src/engine").glob("*.py")):
         copy(checked_text(path), app / "engine" / path.name)
+    copy(checked_text(ROOT / "src/engine/cnb_repo.txt"), app / "engine/cnb_repo.txt")
     helper = checked_text(ROOT / "src/engine/install_update.ps1")
     (app / "engine" / helper.name).write_text(helper.read_text("utf-8-sig"), encoding="utf-8-sig", newline="\r\n")
     for name in USER_FILES:

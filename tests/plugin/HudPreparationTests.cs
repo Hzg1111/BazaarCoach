@@ -124,22 +124,54 @@ public static class HudPreparationTests
             AwaitStatus(client,hud,"发现新版 v99.1.0");
             Check(label.text.Contains("下载") && File.ReadAllLines(events).Length==1,"Manual check duplicated");
             button.Click(); button.Click();
+            AwaitStatus(client,hud,"下载或准备安装失败");
+            var track=Field<CoachFace>(hud,"progressTrack");
+            var fill=Field<CoachFace>(hud,"progressFill").rectTransform;
+            var status=Field<Text>(hud,"updateStatus");
+            Check(!track.gameObject.activeSelf && button.raycastTarget && label.text.Contains("重新下载") &&
+                  pending==null, "Download failure left a stale bar or blocked retry");
+            button.Click(); button.Click();
+            AwaitStatus(client,hud,"50%");
+            Check(track.gameObject.activeInHierarchy && fill.sizeDelta.x==167 &&
+                  status.text.Contains("GitHub") && status.text.Contains("2.0 / 4.0 MB") &&
+                  !button.raycastTarget && pending==null,"Missing midpoint or early install");
+            File.WriteAllText(Path.Combine(paths.Engine,"half"),"");
+            AwaitStatus(client,hud,"正在连接下载源");
+            Check(status.text.Contains("CNB") && fill.sizeDelta.x==0,"Previous source progress survived");
+            File.WriteAllText(Path.Combine(paths.Engine,"restarted"),"");
+            AwaitStatus(client,hud,"25%");
+            Check(status.text.Contains("CNB") && status.text.Contains("1.0 / 4.0 MB") &&
+                  fill.sizeDelta.x==83.5f, "Wrong progress for replacement source");
+            File.WriteAllText(Path.Combine(paths.Engine,"quarter"),"");
+            AwaitStatus(client,hud,"正在校验");
+            Check(fill.sizeDelta.x==334 && pending==null,"Install queued before verification");
+            File.WriteAllText(Path.Combine(paths.Engine,"verified"),"");
             AwaitStatus(client,hud,"已下载并校验");
-            Check(!button.raycastTarget && pending=="99.1.0" && label.text=="等待退出游戏","Queue not persisted");
+            Check(!button.raycastTarget && !track.gameObject.activeSelf &&
+                  pending=="99.1.0" && label.text=="等待退出游戏","Queue not persisted");
             var lines=File.ReadAllLines(events);
             using(var host=Process.GetCurrentProcess())
-                Check(lines.Length==2 && lines[0]==RuntimePaths.Version &&
+                Check(lines.Length==3 && lines[0]==RuntimePaths.Version && lines[1]==lines[2] &&
                       lines[1]==lines[0]+" 99.1.0 "+new string('a',64)+" "+host.Id,"Wrong install arguments");
             hud.Hide();
             client=start();
             client.Poll(hud,11);
             Check(Field<Text>(hud,"updateStatus").text.Contains("上次更新未完成") &&
-                  File.ReadAllLines(events).Length==2,"Pending update not reported or startup check too early");
+                  File.ReadAllLines(events).Length==3,"Pending update not reported or startup check too early");
             client.Poll(hud,12);
             AwaitStatus(client,hud,"发现新版 v99.1.0");
-            Check(File.ReadAllLines(events).Length==3 && Field<GameObject>(hud,"dockDot").activeSelf &&
+            Check(File.ReadAllLines(events).Length==4 && Field<GameObject>(hud,"dockDot").activeSelf &&
                   !Field<RectTransform>(hud,"window").gameObject.activeSelf,"Startup check should only set a badge");
-            Console.WriteLine("PASS: offline update client, opt-in, manual and startup checks, queued install, retry");
+            File.WriteAllText(Path.Combine(paths.Engine,"release_update.py"),
+                "import time\nprint('{', end='', flush=True)\ntime.sleep(12)\n");
+            try
+            {
+                typeof(ReleaseUpdates).GetMethod("Run",BindingFlags.Instance|BindingFlags.NonPublic)
+                    .Invoke(client,new object[]{"",250});
+                throw new Exception("Unterminated progress line should time out");
+            }
+            catch(TargetInvocationException e) when (e.InnerException is TimeoutException) {}
+            Console.WriteLine("PASS: manual and startup checks, progress stream, source switch, retry, verified install, timeout");
         }
         finally
         {

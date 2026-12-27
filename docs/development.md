@@ -105,4 +105,14 @@ CI 不包含游戏资源，只验证不依赖客户端的部分。发布前还�
 4. 在 Hzg1111/BazaarCoach 创建草稿，标签用 `v2.2.0` 这样的三段版本号，上传 `dist/` 的 Windows 完整包、源码 ZIP 和 `SHA256SUMS.txt`。
 5. 确认附件名为 `BazaarCoach-2.2.0-win-x64.zip`、GitHub 生成的 SHA-256 与本地值一致，再发布为最新正式版。更新器从 [GitHub Releases](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) 读取正式版本号、文件名、大小和校验值，用户确认下载时会再查一次。
 
+## 可选的 CNB 更新镜像
+
+1. 在 [CNB](https://docs.cnb.cool/zh/guide/first-repo.html) 创建一个公开仓库，初始化 README。只用它存放更新包。默认分支使用 `main`，其他分支名在 GitHub Actions 仓库变量 `CNB_BRANCH` 中指定。
+2. 将仓库路径（如 `my-team/BazaarCoach`）单独写入 [cnb_repo.txt](../src/engine/cnb_repo.txt)，再构建插件。文件留空时客户端仅连接 GitHub，同步任务跳过。
+3. 在 [CNB 访问令牌](https://docs.cnb.cool/zh/guide/access-token.html) 中将写权限限定在该仓库的发行版（`repo-release:rw`），将令牌保存到 GitHub 仓库的 Actions Secret `CNB_TOKEN`。令牌只用于同步，切勿放进代码或安装包。
+4. 在 GitHub Actions 手动执行 **Mirror stable release to CNB**，核对首次同步。之后发布正式版会自动同步 GitHub 的最新稳定版本。更新包传完并经公开链接回读校验后，任务才替换同一 CNB 发行版 `stable` 下的 `latest.json`。
+5. 在可连接两个源的环境检查版本号、文件大小和 SHA-256，再分别断开一个源复测。客户端按本地网络选择先返回有效 ZIP 前缀的地址，下载失败时从另一源重新下载并独立核对同一摘要。两个源都可访问时优先采用 GitHub 的版本信息。GitHub 无响应时，客户端依赖配置的 CNB 仓库提供版本及摘要。请确保仓库始终由发布者控制。
+
+已安装的旧客户端仍按旧版逻辑更新。首次迁移到带镜像地址的版本时，无法连接 GitHub 的用户可从 CNB 的 `stable` 发行版下载 Windows 包，手动安装一次。
+
 [返回首页](../README.md)

@@ -183,6 +183,8 @@ internal sealed class PveHud
         current = new Text[3], recommended = new Text[3];
     private Action checkUpdate, installUpdate, toggleNotify;
     private CoachFace updateTab, updateAction, notification;
+    private CoachFace progressTrack, progressFill;
+    private float updateProgress = -1f;
     private GameObject updatePage, dockDot, tabDot;
     private Text tabLabel, updateStatus, updateLabel, notificationLabel;
     private string statusText="可手动检查是否有新版本。", actionText="检查更新";
@@ -364,7 +366,8 @@ internal sealed class PveHud
 
     // The controller may publish state before the HUD has finished warming up.
     // Updating these labels must never switch pages or open the window.
-    internal void ShowUpdates(string status, string actionText, bool canInstall, bool busy, bool notify, bool hasNew)
+    internal void ShowUpdates(string status, string actionText, bool canInstall, bool busy, bool notify, bool hasNew,
+                              float progress = -1f)
     {
         statusText=status;
         this.actionText=actionText;
@@ -372,6 +375,7 @@ internal sealed class PveHud
         updating=busy;
         this.notify=notify;
         this.hasNew=hasNew;
+        updateProgress=progress;
         if(updatePage!=null) PaintUpdates();
     }
 
@@ -394,7 +398,9 @@ internal sealed class PveHud
         Label(p,"BazaarCoach  v"+RuntimePaths.Version,16,10,186,30,16,Body,TextAnchor.MiddleLeft,true);
         notification=Face(p,"启动检查",202,10,150,30,Button,Line,7,delegate{toggleNotify?.Invoke();});
         notificationLabel=Label(notification.transform,"",0,0,150,30,14,Soft,TextAnchor.MiddleCenter);
-        updateStatus=Label(p,"",16,44,336,58,15,Soft,TextAnchor.MiddleLeft,false,true);
+        updateStatus=Label(p,"",16,44,336,46,15,Soft,TextAnchor.MiddleLeft,false,true);
+        progressTrack=Face(p,"下载进度",16,92,336,7,Base,Line,4);
+        progressFill=Face(progressTrack.transform,"已下载",1,1,0,5,Light,default(Color32),3);
         updateAction=Face(p,"检查或下载",16,108,336,34,Button,Gold,8,delegate{
             if(!updating) (canInstall?installUpdate:checkUpdate)?.Invoke();
         });
@@ -412,6 +418,9 @@ internal sealed class PveHud
         notification.color=notify?Selected:Button;
         updateStatus.text=statusText;
         updateStatus.color=hasNew?Light:Soft;
+        progressTrack.gameObject.SetActive(updateProgress>=0);
+        if(updateProgress>=0)
+            progressFill.rectTransform.sizeDelta=new Vector2(334*updateProgress,5);
         updateLabel.text=actionText;
         updateLabel.color=updating?Quiet:Body;
         updateAction.raycastTarget=!updating;
