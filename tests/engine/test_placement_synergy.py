@@ -28,6 +28,18 @@ def reduction(side):
     return aura({"$type": "TTargetCardSelf"}, "FlatCooldownReduction", Prerequisites=[prereq])
 
 
+def count(n, condition=None, comparison="GreaterThanOrEqual", *, exclude=False, adjacent=False):
+    subject = (positional("Neighbor", condition) if adjacent else
+               {"$type": "TTargetCardSection", "TargetSection": "SelfHand",
+                "ExcludeSelf": exclude, "Conditions": condition})
+    return {"$type": "TPrerequisiteCardCount", "Subject": subject,
+            "Amount": n, "Comparison": comparison}
+
+
+def gated(*conditions):
+    return aura({"$type": "TTargetCardSelf"}, Prerequisites=list(conditions))
+
+
 class PlacementSynergy(unittest.TestCase):
     def setUp(self):
         self.templates = {}
@@ -53,6 +65,169 @@ class PlacementSynergy(unittest.TestCase):
 
     def links(self):
         return placements._links(self.state, self.ids, self.hand)
+
+    def proposals(self):
+        widths = {c["id"]: placements._width(c) for c in self.state["cards"] if c["id"] in self.ids}
+        links = placements._links(self.state, self.ids, self.hand, widths)
+        original = [(c["id"], placements._slot(c)) for c in self.state["cards"] if c["id"] in self.hand]
+        stash = [k for k in self.ids if k not in self.hand]
+        return list(placements.count_search.seeds(
+            links.counts, original, placements._direct_swaps(original, stash, widths), stash,
+            widths, links.attack, 0, 10, max(1, sum(widths.values()) - 10), placements._pack))
+
+    def test_third_other_item_keeps_saw_and_all_weapons_even_in_quick_search(self):
+        self.state["player"]["attributes"]["Level"] = 3
+        labels = ["Dinosaur", "Relic", "Tool"]
+        rule = count(3, dict(tag("Tool"), Tags=labels), exclude=True)
+        self.add("pig", 1)
+        self.add("claws", 2, size="Medium", tags=["Weapon"])
+        self.add("knife", 4, tags=["Weapon", "Tool", "Relic"])
+        self.add("cutlass", 5, size="Medium", tags=["Weapon"])
+        self.add("sharpener", 7, tags=["Tool"])
+        self.add("saw", 8, tags=labels + ["Weapon"], effects=[gated(rule)])
+        for i in range(8):
+            self.add(f"filler{i}")
+        self.add("ring", tags=["Relic"])
+        self.add("horn", tags=["Tool"])
+        quick = placements.generate(self.state, 24)["layouts"]
+        for name in ("ring", "horn"):
+            self.assertIn([[name if k == "pig" else k, p] for k, p in quick[0]], quick[:3])
+        self.assertEqual(quick, placements.generate(self.state, 512)["layouts"][:24])
+        self.state["player"]["attributes"]["Level"] = 4
+        roomy = placements.generate(self.state, 24)["layouts"]
+        for name in ("ring", "horn"):
+            self.assertIn([[name, 0], *quick[0]], roomy[:3])
+        self.templates["saw"]["Auras"]["0"]["ActiveIn"] = "StashOnly"
+        self.assertFalse(self.proposals())
+
+    def test_dual_wield_and_pacifist_can_remove_multiple_weapons(self):
+        for i in range(4):
+            self.add(f"w{i}", i, tags=["Weapon"])
+        self.add("burner", 4, attrs={"BurnApplyAmount": 5})
+        self.add("skill", skill=True, effects=[gated(count(2, tag("Weapon"), "Equal")),
+                                               gated(count(0, tag("Weapon"), "Equal"))])
+        proposals = self.proposals()
+        self.assertEqual({len(b) for b in proposals}, {1, 3})
+        self.assertTrue(all("burner" in dict(b) for b in proposals))
+        self.assertTrue(all(list(map(list, b)) in placements.generate(self.state, 24)["layouts"]
+                            for b in proposals))
+
+    def test_leftmost_dinosaur_grant_moves_and_never_counts_a_relic_twice(self):
+        labels = ["Dinosaur", "Tool", "Relic"]
+        self.add("skill", skill=True, effects=[{"Action": {"$type":"TAuraActionCardAddTagsList",
+                 "Tags": ["Dinosaur"], "Target": {"$type":"TTargetCardXMost",
+                 "TargetSection":"SelfHand", "TargetMode":"LeftMostCard"}}}])
+        self.add("pig", 0)["tags"] = ["Dinosaur"]
+        self.add("knife", 1, tags=["Tool"])
+        self.add("filler", 2)
+        self.add("saw", 3, tags=labels, effects=[gated(count(3, dict(tag("Tool"), Tags=labels),
+                                                            exclude=True))])
+        for i in range(4, 10):
+            self.add(f"w{i}", i, tags=["Weapon"])
+        self.add("ring", tags=["Relic"])
+        candidates = [dict(b) for b in self.proposals()]
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual((candidates[0]["pig"], candidates[0]["ring"]), (0, 2))
+
+    def test_piano_friend_tag_follows_neighbors(self):
+        self.add("solo", skill=True, effects=[gated(count(1, tag("Friend"), "Equal"))])
+        self.add("a", 0)["tags"] = ["Friend"]
+        self.add("piano", 1, effects=[{"Action": {"$type":"TAuraActionCardAddTagsList",
+                 "Tags": ["Friend"], "Target": positional("Neighbor")}}])
+        self.add("b", 2)["tags"] = ["Friend"]
+        self.add("c", 3)
+        first = dict(self.proposals()[0])
+        self.assertEqual(set(first), {"a", "piano", "b", "c"})
+        self.assertIn(first["piano"], (0, 3))
+
+    def test_total_items_and_size_count_cross_widths_without_overflow(self):
+        for i in range(4):
+            self.add(f"m{i}", 2*i, size="Medium")
+        self.add("a", 8)
+        self.add("b", 9)
+        self.add("x")
+        self.add("y")
+        self.add("few", skill=True, effects=[gated(count(5, comparison="LessThanOrEqual"))])
+        self.add("many", skill=True, effects=[gated(count(7))])
+        self.add("pair", skill=True, effects=[gated(count(2, {"$type":"TCardConditionalSize",
+                                                               "Sizes":["Medium"]}, "Equal"))])
+        cases = self.proposals()
+        self.assertTrue(any(len(b) == 5 for b in cases))
+        self.assertTrue(any(len(b) == 7 for b in cases))
+        self.assertTrue(any(sum(k.startswith("m") for k, _ in b) == 2 for b in cases))
+        self.assertTrue(all(sum(1 + k.startswith("m") for k, _ in b) <= 10 for b in cases))
+
+    def test_hidden_tags_only_from_active_enchantment_and_distinct_cards(self):
+        hidden = {"$type": "TCardConditionalHiddenTag", "Tags": ["Burn"], "Operator": "Any"}
+        box = self.add("showcase", 0)
+        self.templates["showcase"]["Enchantments"] = {
+            "Fiery": {"Auras":{"x": gated(count(2, hidden))}, "HiddenTags":["BurnReference"]}}
+        self.add("a", 1)
+        self.add("b", 2)
+        self.add("torch")
+        self.templates["torch"]["HiddenTags"] = ["Burn"]
+        self.add("flame")
+        self.templates["flame"]["HiddenTags"] = ["Burn"]
+        self.assertFalse(self.proposals())
+        box["enchant"] = "Fiery"
+        self.assertTrue(any({"torch","flame","showcase"} <= set(dict(b)) for b in self.proposals()))
+
+    def test_two_counts_in_one_ability_must_both_be_met(self):
+        def category(name):
+            return {"$type": "TCardConditionalAnd", "Conditions": [
+                {"$type": "TCardConditionalType", "CardType": "Item"}, tag(name)]}
+        self.add("band", skill=True, effects=[gated(count(2, category("Friend")),
+                                                    count(2, category("Instrument")))])
+        self.add("both", 0, tags=["Instrument", "Friend"])
+        self.add("drum", tags=["Instrument"])
+        self.add("other", 1)
+        self.assertFalse(self.proposals())
+        self.add("pet", tags=["Friend"])
+        self.assertTrue(any({"pet", "drum", "both"} <= set(dict(b)) for b in self.proposals()))
+
+    def test_two_neighbors_and_adjacent_only_friend(self):
+        size = {"$type":"TCardConditionalSize", "Sizes":["Medium"]}
+        self.add("scale", 0, size="Medium", effects=[gated(count(2, size, adjacent=True))])
+        self.add("left", 2, size="Medium")
+        self.add("right", 4, size="Medium")
+        self.add("rifle", 6, effects=[gated(count(1, tag("Friend"), "Equal"),
+                                          count(1, tag("Friend"), adjacent=True))])
+        self.add("spare", 7)
+        self.add("pet", 8, tags=["Friend"])
+        self.add("buddy", 9, tags=["Friend"])
+        boards = [dict(b) for b in self.proposals()]
+        self.assertTrue(any({b["left"], b["right"]} == {b["scale"]-2, b["scale"]+2} for b in boards))
+        self.assertTrue(any(len(keys := {"pet","buddy"} & b.keys()) == 1 and
+                            abs(b[next(iter(keys))] - b["rifle"]) == 1 for b in boards))
+
+    def test_three_large_swaps_and_impossible_extra_source(self):
+        self.add("saw", 0, tags=["Tool"], effects=[gated(count(3, tag("Tool"), exclude=True))])
+        for i in range(3):
+            self.add(f"t{i}", size="Large", tags=["Tool"])
+        self.add("spare")
+        self.add("large", 1, size="Large")
+        self.add("second", 4, size="Large")
+        self.add("last", 7, size="Large")
+        self.assertEqual([set(dict(b)) for b in self.proposals()], [{"saw", "t0", "t1", "t2"}])
+        # Requiring a fourth, distinct Tool would take eleven board sockets.
+        self.templates["saw"]["Auras"]["0"]["Prerequisites"][0]["Amount"] = 4
+        self.templates["spare"]["Tags"] = ["Tool"]
+        self.assertFalse(self.proposals())
+
+    def test_new_effects_before_another_variant_and_avoid_breaking_an_active_pair(self):
+        self.add("weapon", 0, tags=["Weapon"])
+        self.add("core", 1, tags=["Weapon"])
+        self.add("filler", 2)
+        self.add("rest", 3)
+        for i in range(4):
+            self.add(f"tool{i}", tags=["Tool"])
+        self.add("pet", tags=["Friend"])
+        self.add("skill", skill=True, effects=[gated(count(1, tag("Tool"))),
+                                               gated(count(1, tag("Friend"))),
+                                               gated(count(2, tag("Weapon"), "Equal"))])
+        quick = placements.generate(self.state, 24)["layouts"]
+        self.assertIn("pet", set(dict(quick[1])) | set(dict(quick[2])))
+        self.assertTrue(all({"weapon", "core"} <= set(dict(b)) for b in quick[:3]))
 
     def test_same_socket_swaps_survive_quick_and_deep_search(self):
         # Four small and three medium cards, two matching reserves of each

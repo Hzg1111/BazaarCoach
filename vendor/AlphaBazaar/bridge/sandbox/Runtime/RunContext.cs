@@ -53,7 +53,7 @@ public sealed class RunContext : IRun
     public EPlayMode PlayMode => EPlayMode.Unranked;
 
     public Combatant Player = null!;
-    public Combatant Opponent = null!;
+    public Combatant? Opponent;
 
     public bool SandstormActive;
 

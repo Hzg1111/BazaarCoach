@@ -12,6 +12,7 @@ from threading import Lock, Timer
 import card_stats
 import client_text
 import formation
+import health_effects
 import transforms
 
 HOME = Path(__file__).resolve().parent / "battle"
@@ -129,25 +130,14 @@ def player_side(state, warnings):
 
 def _counter_refs(card, template):
     """Only inspect the equipped tier, enchantment and completed quest rewards."""
-    tier = template["Tiers"][card["tier"]]
-    extra = [(template.get("Enchantments") or {}).get(card.get("enchant")) or {}]
-    for group in template.get("Quests") or ():
-        for entry in group.get("Entries") or ():
-            target = entry.get("Target")
-            if type(target) is int and card["observed"].get(entry.get("AttributeType"), 0) >= target:
-                extra.append(entry.get("Reward") or {})
-    for field, ids in (("Auras", "AuraIds"), ("Abilities", "AbilityIds")):
-        for source in (template, *extra):
-            for key, effect in (source.get(field) or {}).items():
-                if source is template and tier.get(ids) is not None and key not in tier[ids]:
-                    continue
-                if effect.get("WorksIn") == "OutOfCombatOnly" or effect.get("ActiveIn") == "StashOnly":
-                    continue
-                value = (effect.get("Action") or {}).get("Value") or {}
-                if (isinstance(value, dict) and value.get("$type") == "TReferenceValuePlayerAttribute"
-                        and (value.get("Target") or {}).get("TargetMode") == "Self"
-                        and value.get("AttributeType") in _COUNTERS):
-                    yield value["AttributeType"]
+    for effect in health_effects.active_effects(card, template):
+        if effect.get("ActiveIn") == "StashOnly":
+            continue
+        value = (effect.get("Action") or {}).get("Value") or {}
+        if (isinstance(value, dict) and value.get("$type") == "TReferenceValuePlayerAttribute"
+                and (value.get("Target") or {}).get("TargetMode") == "Self"
+                and value.get("AttributeType") in _COUNTERS):
+            yield value["AttributeType"]
 
 
 def _counter_gaps(packet):

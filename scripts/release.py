@@ -170,6 +170,8 @@ def pack(out, files):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--game", type=Path)
+    parser.add_argument("--output", type=Path, default=ROOT / "dist",
+                        help="Destination for the archives and their checksum file")
     parser.add_argument("--cache", type=Path, default=ROOT / ".cache")
     parser.add_argument("--download", action="store_true", help="Download missing pinned runtime packages")
     parser.add_argument("--source-only", action="store_true", help="No game or runtime downloads required")
@@ -181,9 +183,9 @@ def main():
         if sys.platform != "win32" or not args.game or not (args.game / "TheBazaar.exe").is_file():
             parser.error("Specify --game with the Windows client directory")
         fetch(args.cache, args.download)
-    build, dist = ROOT / "build", ROOT / "dist"
+    build, dist = ROOT / "build", args.output
     build.mkdir(exist_ok=True)
-    dist.mkdir(exist_ok=True)
+    dist.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="pkg-", dir=build) as tmp:
         tmp = Path(tmp)
         source_zip = tmp / (STEM + "-source.zip")

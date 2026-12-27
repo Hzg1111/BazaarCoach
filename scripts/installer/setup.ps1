@@ -169,6 +169,9 @@ function New-StagedCopy([hashtable]$Entries, [string]$Stage) {
         $count++
     }
     if ($count -ne $Entries.Count) { throw '发布包不完整，请重新下载并完整解压。' }
+    # BepInEx 5 caches plugin metadata by DLL write time. Releases share a
+    # fixed ZIP timestamp, so stamp only the verified copy before activation.
+    [IO.File]::SetLastWriteTimeUtc("$Stage\plugins\BazaarCoach.dll", [DateTime]::UtcNow)
     $lines = foreach ($key in $Entries.Keys) { "$($Entries[$key])  payload/BepInEx/$key" }
     [IO.File]::WriteAllLines("$Stage\BazaarCoach\$receipt",[string[]]$lines,[Text.UTF8Encoding]::new($false))
 }

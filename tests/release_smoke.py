@@ -166,7 +166,18 @@ def run(client, package, tmp):
     bpp = plugins / "BazaarPlusPlus.dll"
     shutil.copyfile(next((src/"plugins").rglob(bpp.name)), bpp)
     original = digest(bpp)
+    # zipfile.extractall writes the current time. Reproduce a Windows
+    # extractor that preserves the same timestamp across releases instead.
+    packaged = release / "payload/BepInEx/plugins/BazaarCoach.dll"
+    old_stamp = int(time.time()) - 86400
+    os.utime(packaged, (old_stamp, old_stamp))
+    archive_time = packaged.stat().st_mtime_ns
+    started = time.time()
     setup("Install")
+    need(started - 2 <= target.stat().st_mtime <= time.time() + 2,
+         "Installed DLL kept the archive timestamp used by BepInEx's metadata cache")
+    need(packaged.stat().st_mtime_ns == archive_time and digest(target) == digest(packaged),
+         "Installer changed the source DLL or installed different bytes")
     setup("Check")
     for mode in ("pve", "formation"):
         simulate(game, tmp, mode)

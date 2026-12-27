@@ -180,7 +180,7 @@ public sealed class Session
         Solve(needsStash);
     }
 
-    private RunContext Context(Combatant p, Combatant e) =>
+    private RunContext Context(Combatant p, Combatant e = null) =>
         new() {Player = p, Opponent = e, Day = day, Hour = hour};
 
     // Only fit the original choice screen. Moving a card preserves its own permanent
@@ -189,8 +189,9 @@ public sealed class Session
     {
         var map = new Dictionary<Card, CardInstance>();
         var side = player.Build(true, layouts[0], map);
-        var dummy = new Combatant {CombatantId = ECombatantId.Opponent, Health = 100, HealthMax = 100};
-        var engine = new CombatEngine(Context(side, dummy), rules with {RunPhase = true}, 1);
+        // A fabricated opponent would make Scythe and Anchor absorb part
+        // of their enemy-dependent damage into permanent inventory gains.
+        var engine = new CombatEngine(Context(side), rules with {RunPhase = true}, 1);
         int targetHp = player.Hp;
         void Inspect()
         {
@@ -300,17 +301,21 @@ public sealed class Session
         if (needsStash) player.PrepareBenches(layouts, map);
     }
 
-    private Trial Fight(int layout, int enemy, int seed, bool benchmark, bool timeline, long previewHp)
+    private Trial Fight(int layout, int enemy, int seed, bool benchmark, bool timeline, long previewHp,
+                        int? targetHp)
     {
         Trial result = null;
         try
         {
             var p = player.Build(true, layouts[layout]);
             var e = enemies[enemy].Build(false);
+            // Override this trial only, before opening auras read the enemy.
+            // The shared Side remains the basis for the other paired batches.
+            if (targetHp.HasValue) e.Health = e.HealthMax = targetHp.Value;
             // A passive target measures board damage alone. Do not credit sandstorm kills.
             var policy = benchmark ? rules with {MaxCombatMs=30000, SandstormDamageStartMs=31000,
                                                  SandstormWarningMs=31000, TrainingTimeline=timeline} : rules;
-            var combat = new CombatEngine(Context(p,e), policy, seed);
+            var combat = new CombatEngine(Context(p,e), policy, seed) { CaptureInteractions = false };
             var r = combat.Run();
             // Freeze all score fields before continuing. Only the timeline list
             // remains live while queued damage plays out after a training kill.
@@ -343,12 +348,20 @@ public sealed class Session
         bool timeline = benchmark && (bool?)args["timeline"] == true;
         long previewHp = timeline && args["previewHp"]?.Type == JTokenType.Integer ? (long)args["previewHp"] : 0;
         var pairs = args["pairs"].ToObject<int[][]>();
+        int? targetHp = null;
+        if (args["targetHp"] is JToken hp)
+        {
+            if (!benchmark || hp.Type != JTokenType.Integer || (int)hp is < 1 or > 200000 ||
+                pairs.Any(pair => enemies[pair[1]].Monster))
+                throw new InvalidDataException("targetHp requires a training target and HP in 1..200000");
+            targetHp = (int)hp;
+        }
         var all = new Trial[checked(samples * pairs.Length)];
         Parallel.For(0, all.Length, new ParallelOptions {MaxDegreeOfParallelism = Math.Min(2, Environment.ProcessorCount)},
             i => {
                 var pair = pairs[i / samples];
                 all[i] = Fight(pair[0],pair[1],unchecked(seed + (i % samples) * 7919 + (benchmark ? 0 : pair[1] * 1000003)),
-                               benchmark, timeline && !enemies[pair[1]].Monster, previewHp);
+                               benchmark, timeline && !enemies[pair[1]].Monster, previewHp, targetHp);
             });
         return pairs.Select((pair,i) => {
             var trials = all.AsSpan(i*samples,samples).ToArray();

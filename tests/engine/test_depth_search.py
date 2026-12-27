@@ -1,5 +1,6 @@
 """Bounded roster diversity, directed links and nested scan levels."""
 from collections import Counter
+from itertools import combinations
 from pathlib import Path
 import sys
 import unittest
@@ -101,6 +102,52 @@ class DepthSearch(unittest.TestCase):
             members = {frozenset(dict(board)) for board in result["layouts"]}
             self.assertEqual(len(members), limit)
             self.assertTrue(all(len(group) == 10 for group in members))
+
+    def test_resume_all_pair_swaps_and_direct_substitutions_after_quick_search(self):
+        # Ten distinct receivers with directional effects. The linked-order
+        # stream alone can fill the old 24-position budget for the original.
+        hand = [f"hand{i}" for i in range(10)]
+        reserves = [f"reserve{i}" for i in range(10)]
+        for i, key in enumerate(hand):
+            self.add(key, i, weapon=True, effect=target("LeftCard"))
+            self.add(reserves[i], weapon=True)
+        moves = set()
+        for i, j in combinations(range(10), 2):
+            pair = hand.copy()
+            pair[i], pair[j] = pair[j], pair[i]
+            moves.add(tuple(pair))
+        direct = {tuple(hand[:i] + [key] + hand[i + 1:])
+                  for i in range(10) for key in reserves}
+        for depth, result in self.levels():
+            orders = {tuple(dict(b)) for b in result["layouts"]}
+            self.assertIn((hand[-1], *hand[1:-1], hand[0]), orders)
+            if depth >= 256:
+                self.assertTrue(moves <= orders)
+                self.assertTrue(direct <= orders)
+            if depth == 64:
+                self.assertGreaterEqual(len({frozenset(order) for order in orders}), 45)
+        for n in (1, 2, 6, 12, 23, 25, 48, 65, 167):
+            self.assertEqual(placements.generate(self.state, n)["layouts"], result["layouts"][:n])
+
+    def test_swapping_equal_width_cards_preserves_socket_gaps(self):
+        self.add("left", 0, effect=target("RightCard"))
+        self.add("middle", 1, 2)
+        self.add("right", 8)
+        self.add("reserve")
+        quick = placements.generate(self.state, 24)["layouts"]
+        self.assertIn([["right", 0], ["middle", 1], ["left", 8]], quick)
+
+    def test_pair_swaps_keep_same_tick_order_when_links_do_not_change(self):
+        # No adjacency or edge bonuses. A shared cooldown plus an on-use
+        # listener still makes all 45 pair exchanges distinguishable.
+        for i in range(10):
+            self.add(str(i), i)["attributes"]["CooldownMax"] = 3000
+        self.templates["0"]["Abilities"] = {"0": {
+            "Trigger": {"$type": "TTriggerOnItemUsed"}, "Action": {}}}
+        boards = placements.generate(self.state, 128)["layouts"]
+        swaps = {tuple(dict(b)) for b in boards if len(b) == 10 and
+                 sum(key != str(i) for i, (key, _) in enumerate(b)) == 2}
+        self.assertEqual(len(swaps), 45)
 
     def test_small_pool_becomes_exhaustive_without_replacing_quick_prefix(self):
         self.state["player"]["attributes"]["Level"] = 1

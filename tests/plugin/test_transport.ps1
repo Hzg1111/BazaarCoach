@@ -43,7 +43,8 @@ for line in sys.stdin:
     if command == 'refresh 事件42':
         publish('ready', key='事件42', message='三只野怪')
     if command == 'refresh 事件42 3250 4':
-        publish('ready', key='事件42', targetHp=3250, targetRequest=4)
+        publish('ready', key='事件42', targetHp=3250, targetRequest=4, mode='formation',
+                reportId=2, showMessage=True, rows=[dict(index=1, reasonCode='uncertain')])
     if command.startswith('refresh 事件42 limit='):
         publish('ready', key='事件42', limit=int(command.split('=')[1]))
     if command == 'refresh slow':

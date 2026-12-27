@@ -122,7 +122,11 @@ public sealed class PvePlugin : BaseUnityPlugin
             }
             if(animating) animating=hud.Animate(now);
             if(session==null) return;
-            if(!shown && now>=hiddenUntil) { Release(); return; }
+            if(!shown)
+            {
+                if(now>=hiddenUntil) Release();
+                return;
+            }
             if(shown && view.ExpireTarget(now)) hud.Paint(view);
             if(page.Reading)
             {
@@ -168,6 +172,10 @@ public sealed class PvePlugin : BaseUnityPlugin
             {
                 string prior=view.Key;
                 string request=view.Receive(msg);
+                if(view.Status=="ready") page.Commit(view.ReportId);
+                // An in-flight response can predate the capture made on
+                // reopening. It must not revive advice for a sold item.
+                if(view.ReportId>0 && page.Changed) view.Stale=true;
                 if(shown && request!=null && !Send(request)) return;
                 if(prior.Length!=0 && prior!=view.Key && (view.Status!="error" || view.Key.Length>0))
                 {
@@ -193,6 +201,7 @@ public sealed class PvePlugin : BaseUnityPlugin
     }
     private long Publish(JObject frame)
     {
+        page.Observe(frame);
         return writer.Post(frame, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), session);
     }
     private void ReportError(string message)
@@ -236,10 +245,18 @@ public sealed class PvePlugin : BaseUnityPlugin
             long captured=Stopwatch.GetTimestamp();
             if(bridge==null || view==null || !view.IsPage || page==null || !page.Matches(frame))
                 Begin(frame);
+            else
+            {
+                // The window was asleep. Mark the old board before painting it,
+                // then let the bridge acknowledge the just-captured heartbeat.
+                view.Stale=!page.SameBoard(frame);
+                pendingTicket=Publish(frame);
+                deadline=Time.unscaledTime+24;
+                captureAt=Time.unscaledTime+.60f;
+            }
             shown=true;
             long published=Stopwatch.GetTimestamp();
             hud.Open(view);
-            if(view.Status=="ready" && view.ChangedTier) Refresh();
             if(!measured && hud.Prepared)
             {
                 captureTicks=captured-tick;
@@ -272,7 +289,7 @@ public sealed class PvePlugin : BaseUnityPlugin
             if(session!=null) { Hide(); Release(); }
             return false;
         }
-        deadline=Time.unscaledTime+105;
+        deadline=Time.unscaledTime+(view.Limit>=256 ? 205 : 115);
         view.Status="running";
         bridge.RequestRefresh(key,limit:view.Limit);
         return true;
@@ -283,8 +300,8 @@ public sealed class PvePlugin : BaseUnityPlugin
         int before=view.DisplayHp;
         view.AdjustTarget(direction,Time.unscaledTime);
         if(view.DisplayHp==before) return;
-        // The target argument only reads the cached damage traces. It never
-        // captures a board, starts the worker or requests more battles.
+        // HP-sensitive items remeasure only the displayed boards.
+        deadline=Time.unscaledTime+75;
         bridge.RequestRefresh(view.Key,view.DisplayHp,view.TargetRequest);
         hud.Paint(view);
     }

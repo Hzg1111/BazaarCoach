@@ -101,6 +101,10 @@ public static class PveTransportTests
                 var threshold=Wait(pipe, "ready");
                 Check((int)threshold["targetHp"] == 3250 && (int)threshold["targetRequest"] == 4,
                       "Lost training HP or request number in transit");
+                var parsed = new PveView();
+                parsed.Receive(threshold);
+                Check(parsed.ReportId == 2 && parsed.ShowMessage && parsed.Current.Explain &&
+                      parsed.Current.ReasonCode == "uncertain", "Structured report fields lost in transit");
                 foreach(int limit in PveView.Limits)
                 {
                     pipe.RequestRefresh((string)info["key"],limit:limit);
@@ -147,14 +151,33 @@ public static class PveTransportTests
         ((JArray)next["cards"]).RemoveAt(0);
         Check(ReportPage.Bind(next) == null, "Incomplete click reserved for next page");
         var page = ReportPage.Bind(input);
+        Check(!page.SameBoard(input), "Click was treated as a completed simulation");
+        page.BeginRead(input);
+        Check(page.ConfirmRead((JObject)input.DeepClone()) && !page.SameBoard(input),
+              "Confirmed input was treated as a completed simulation");
+        page.Observe(input);
+        page.Commit(1);
+        Check(!page.Changed && page.SameBoard((JObject)input.DeepClone()), "Reopened snapshot lost the completed report");
         var moved = (JObject)input.DeepClone();
         moved["cards"][1]["socket"] = "Socket_0";
+        Check(page.Matches(moved) && !page.SameBoard(moved), "Changed slots reused a fresh report");
         page.BeginRead(moved);
         var settled = (JObject)moved.DeepClone();
         settled["cards"][1]["attributes"] = new JObject { {"CritChance",58}, {"PercentCooldownReduction",13} };
         Check(!page.ConfirmRead(settled) && page.Reading, "Calibrated before a moved card's stats arrived");
         Check(page.ConfirmRead((JObject)settled.DeepClone()) && !page.Reading, "Stable read never completed");
         Check(!page.ConfirmRead(settled), "Dragging alone scheduled another calculation");
+        page.Observe(settled);
+        page.Commit(0);
+        page.Commit(1);
+        Check(page.Changed && !page.SameBoard(settled) && page.SameBoard(input),
+              "A pending or failed refresh overwrote the last successful board");
+        page.Commit(2);
+        Check(!page.Changed && page.SameBoard(settled) && !page.SameBoard(moved) && !page.SameBoard(input),
+              "Committed snapshot ignored a socket or aura change");
+        var restored = (JObject)moved.DeepClone();
+        restored["cards"][1]["attributes"] = settled["cards"][1]["attributes"].DeepClone();
+        Check(page.SameBoard(restored), "Returning to the same slots and attributes stayed stale");
         page.BeginRead(input);
         Check(!page.ConfirmRead(new JObject()), "Read leaked into a different event");
         next = (JObject)input.DeepClone();

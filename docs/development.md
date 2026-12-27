@@ -8,7 +8,7 @@
 
 一次快捷键或点击请求只针对当前页面。Unity 主线程读取可见选项和己方状态，后台写入最新快照，写入完成后才允许启动 Python。每次会话用随机会话标识隔离。C# 和 Python 使用标准输入输出管道，Python 与独立战斗进程也使用本地管道。没有监听端口或控制游戏的指令。
 
-手动模拟时隔 0.25 秒复读一次，连续两次牌位和属性一致才提交。窗口活动时每 0.6 秒检查牌面，保留同页变动前的结果。收起已完成的战报时会保留最多 15 秒，以便快速回看。退出事件、超时或子进程异常时释放会话。战斗进程限制两路并行并使用较低优先级。检查安装时会主动运行一场本机测试，不需要玩家快照。
+手动模拟时隔 0.25 秒复读一次，连续两次牌位和属性一致才提交。窗口活动时每 0.6 秒检查牌面，保留同页变动前的结果。收起已完成的战报时停止采集，缓存最多 15 秒，重开时立即核对牌面。快照序号和时间戳只负责传输，恢复原牌面可重新使用原结果。退出事件、超时或子进程异常时释放会话。战斗进程限制两路并行并使用较低优先级。检查安装时会主动运行一场本机测试，不需要玩家快照。
 
 ## 构建
 
@@ -47,13 +47,14 @@ python -B -X utf8 scripts/release.py --source-only
 完整发布测试使用本地已安装的游戏和 BPP，将必要引用复制到临时目录，放置空的进程占位文件，使用合成的牌面验证两个模式。只对临时副本调用安装和卸载。测试首先刻意省略 BPP，应看到一次依赖错误。之后完成安装、检查、两种模式的初测与复测、卖牌后保留结果和卸载，最后打印 PASS。游戏更新如更改了测试物品名或预设，需要人工复核样例。
 
 ```powershell
-python -B -X utf8 tests/release_smoke.py --game $game --zip dist/BazaarCoach-2.1.4-win-x64.zip
+python -B -X utf8 tests/release_smoke.py --game $game --zip dist/BazaarCoach-2.2.0-win-x64.zip
 ```
 
 游戏内已安装同版插件时，以下命令可对照真实卡库检查野怪。也可以给命令追加 `--app <解压目录>/payload/BepInEx/BazaarCoach` 测试未安装的完整包。用例会额外启动本机计算进程，建议在没有战斗时执行。
 
 ```powershell
 python -B -X utf8 tests/transform_combat.py --game $game
+python -B -X utf8 tests/opponent_health_combat.py --game $game
 python -B -X utf8 tests/tag_combat.py --game $game
 python -B -X utf8 tests/aura_order_combat.py --game $game
 python -B -X utf8 tests/ammo_combat.py --game $game
@@ -62,6 +63,7 @@ python -B -X utf8 tests/timeline_combat.py --game $game
 python -B -X utf8 tests/control_combat.py --game $game
 python -B -X utf8 tests/freeze_trigger_combat.py --game $game
 python -B -X utf8 tests/stash_combat.py --game $game
+python -B -X utf8 tests/count_combat.py --game $game
 python -B -X utf8 tests/destruction_combat.py --game $game
 python -B -X utf8 tests/monster_audit.py --game $game --samples 16
 python -B -X utf8 tests/monster_audit.py --game $game --samples 64 --stress --json build/audit.json
@@ -73,13 +75,23 @@ python -B -X utf8 tests/monster_audit.py --game $game --samples 64 --stress --js
 
 标签回归测试从多个初始棋盘复测相同目标站位，比较钢琴相邻、移开及入仓后的加伤。先还原模板与附魔，自当前光环结算结果中识别临时标签，再拟合属性。对照组的永久额外伙伴标签在更换布局后仍应保留。
 
+数量条件分两步验证。`tests/count_combat.py` 先检查 24 档能否生成符合条件的候选，再用战斗进程对比换阵前后的冷却、首击、暴击、生命值和伤害。预选按物品实例计数，分别检查当前品质、附魔、场上数量、相邻位置和技能授予的标签。每档保留原阵，达标的候选仍须通过同一组战斗测试才能获得推荐。
+
 仓库测试用相同的持牌集合切换上阵物品，分别核对只数仓库和同时统计两区的效果。保留原仓库空隙，换下的物品优先填空，无法放下时才紧凑排列。战斗中仓库物品只能按模板参与被动效果，不能自行出手。冻结测试分别检查施放事件、实际增加的冻结时长和解除冻结后下一次出手时间。
 
 站位搜索先保留原位，用上场实例、相邻和方向目标、格子效果以及可能改变结算的同帧顺序合并重复候选。优先保留同尺寸原格替换。变形或动态触发来源等无法确定目标的情况按完整站位区分。
 
 战报以 `refresh <key> limit=N` 请求 24、64、128、256 或 512 个站位。切档只保存选择，点击模拟时才发请求。原始数字参数仍用于移动血线。回包中 `limit` 是请求上限，`tested` 是实际候选数，`rosters` 按上场模板及其数量去重。各档沿用较低档候选，按武器、直伤、灼烧与剧毒来源轮换组合。复测时单独给原阵换位留名额，仓库方案先比较不同输出来源，每种上场组合只取一个代表。
 
-同日估血初筛从同一条伤害曲线提取估血的 100%、125%、150%、175%、200% 五个首次达标时间，达到最后一档就停止延长。复测保留完整 30 秒曲线，每个种子只贡献一个五档均值，未达到的档位计 30 秒。手选血线按单档比较，野怪用实际战斗胜负。
+同日估血按 100%、125%、150%、175%、200% 五档评分。普通阵容用逐场曲线取首次达标时间，依赖敌方生命、治疗或护盾的阵容按各档实际击杀时间计算。每个种子只贡献一个五档均值，未达到的档位计 30 秒。调节血线只更新已展示的阵容，按原复测种子重算有联动的方案，回到估血时恢复五档评分。
+
+初筛先验证原阵、直接替换、不同输出核心和武器路线。原阵对参考对手全胜且已有足够多种全胜方案时，落后的候选即使全胜也无法入围，才会跳过对应的参考战斗。血量联动初筛将未测试档位的耗时按零估算，只有这种最乐观情况也无法入围才会提前结束。所有同分方案继续比较。入围后使用独立种子复测。
+
+在本机编译后，可用本地牌面核对加速路径与全量路径。脚本逐项比较入围方案、胜场、逐场轨迹、评分和战报。全量路径关闭缓存与提前结束。
+
+```powershell
+python -B -X utf8 tests/replay_compare.py --game $game --worker build/bin/CoachBattle.dll --limit 512 snapshot.json
+```
 
 推荐要求参考野怪胜场及主血线击杀数不下降。击杀数相等时，主血线允许的平均用时回退上限为 200 毫秒和原用时 2% 中的较大值。使用独立于初筛的同种子复测结果，对击杀次数、达标时间或未击杀时的伤害进行单侧配对符号检验，按复测候选数校正 5% 门槛。
 
@@ -90,7 +102,7 @@ CI 不包含游戏资源，只验证不依赖客户端的部分。发布前还�
 1. 确认非商业许可、第三方声明和[游戏协议](https://store.steampowered.com/eula/1617400_eula_0)适用于拟发布用途。检查变更记录、VERSION、RuntimePaths.cs 和文档中的版本号一致。
 2. 仅将源码仓库推送至 GitHub。不要将 `build/`、`dist/`、`.cache/` 或本地游戏目录加入 Git。不要将整个工作区上传。
 3. 完整构建并验证最终 ZIP。源代码专用构建没有重新生成全套校验值，不可直接用其旧校验值发布。
-4. 在 Hzg1111/BazaarCoach 创建草稿，标签用 `v2.1.4` 这样的三段版本号，上传 `dist/` 的 Windows 完整包、源码 ZIP 和 `SHA256SUMS.txt`。
-5. 确认附件名为 `BazaarCoach-2.1.4-win-x64.zip`、GitHub 生成的 SHA-256 与本地值一致，再发布为最新正式版。更新器从 [GitHub Releases](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) 读取正式版本号、文件名、大小和校验值，用户确认下载时会再查一次。
+4. 在 Hzg1111/BazaarCoach 创建草稿，标签用 `v2.2.0` 这样的三段版本号，上传 `dist/` 的 Windows 完整包、源码 ZIP 和 `SHA256SUMS.txt`。
+5. 确认附件名为 `BazaarCoach-2.2.0-win-x64.zip`、GitHub 生成的 SHA-256 与本地值一致，再发布为最新正式版。更新器从 [GitHub Releases](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) 读取正式版本号、文件名、大小和校验值，用户确认下载时会再查一次。
 
 [返回首页](../README.md)

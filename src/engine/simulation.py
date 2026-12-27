@@ -9,6 +9,7 @@ import hero_hp
 import lineup_compare
 import opponents
 import placements
+import reference_probe
 
 DEFAULTS = dict(limit=24, samples=16, seed=41813)
 
@@ -97,23 +98,34 @@ def _report(enemy, rows, labels):
     tested = [_summary(row, base["outcomes"], labels[row["layout"]]) for row in rows]
     # Incomplete effects and exceptions are never allowed to win by omission.
     verified = [r for r in tested if not r["unsupported"] and "error" not in r]
-    best = max(verified, key=lambda r: (r["wins"], -int(bool(r["id"])), -r["seconds"]), default=None)
-    if not best or not any(r["id"] == 0 for r in verified):
+    # Test each eligible alternative. A faster but noisy tie must not veto
+    # another layout that reliably wins more often on the same seed pairs.
+    comparisons = max(1, len(verified) - 1)
+    def passes(row):
+        b, w = row["better"], row["worse"]
+        if b <= w:
+            return False
+        tail = sum(math.comb(b+w, k) for k in range(w+1))
+        return 40 * comparisons * tail < 1 << (b+w)
+
+    if not any(r["id"] == 0 for r in verified):
         recommendation, reason = None, "基准战斗有未覆盖效果，暂停自动排序"
-    elif best["id"] == 0:
-        recommendation, reason = 0, "未发现复测胜率更高的站位"
+        code = "unverified"
     else:
-        # Paired exact sign test with a family-wise correction for all finalists.
-        b, w = best["better"], best["worse"]
-        tail = sum(math.comb(b+w,k) for k in range(w+1)) / (1 << (b+w))
-        clear = 2*tail*max(1,len(verified)-1) < 0.05
-        recommendation = best["id"] if clear else 0
-        reason = "配对复测有明确改善" if clear else "有更高点估计，样本不足以确定换位收益"
+        best = max((r for r in verified if passes(r)),
+                   key=lambda r: (r["wins"], -r["seconds"]), default=None)
+        recommendation = best["id"] if best else 0
+        if best:
+            code, reason = "improved", "配对复测有明确改善"
+        elif any(r["better"] > r["worse"] for r in verified):
+            code, reason = "uncertain", "有更高点估计，样本不足以确定换位收益"
+        else:
+            code, reason = "original", "未发现复测胜率更高的站位"
     # Never feed this value back into Build(): that would apply the same aura twice.
     return dict(index=enemy["index"], name=enemy.get("zh") or enemy["name"], results=tested,
                 preset_hp=enemy["hp"], hp=base.get("opening_hp", 0),
                 estimate=enemy.get("estimate", ""),
-                recommended=recommendation, reason=reason)
+                recommended=recommendation, reason=reason, reasonCode=code)
 
 
 def _item_names(state, layouts):
@@ -173,7 +185,8 @@ def _weapon_counts(state, boards):
 
 
 def simulate(state, *, limit=24, samples=16, seed=41813, timeout=80,
-             formation_review=False, current=None, target_hp=None, timeline=False):
+             formation_review=False, current=None, target_hp=None, timeline=False,
+             cache=None, retain_packet=False, full_probe=False, probe_seed=None):
     if target_hp is not None and (not formation_review or type(target_hp) is not int
                                   or not 100 <= target_hp <= hero_hp.MAX_TARGET):
         raise ValueError("靶血仅用于站位优化，范围为 100 到 100000")
@@ -215,6 +228,7 @@ def simulate(state, *, limit=24, samples=16, seed=41813, timeout=80,
             estimate["hp"] = target_hp
         estimate["items"] = battle_engine.add_training_target(packet, estimate)
     probe = max(2, min(12, samples//8))
+    initial_seed = seed if probe_seed is None else probe_seed
     if current is not None and not current():
         raise battle_engine.Superseded("局面已变化")
     with battle_engine.worker(packet, warnings, timeout=timeout) as execute:
@@ -232,21 +246,51 @@ def simulate(state, *, limit=24, samples=16, seed=41813, timeout=80,
                 results.extend(_track_coverage(execute(part), coverage, batch.get("benchmark", False)))
             return results
 
-        pairs = [(l,e) for e in range(len(enemies)) for l in range(len(boards))]
-        rows = run(dict(pairs=pairs, samples=probe, seed=seed))
-        grouped = defaultdict(list)
-        for r in rows:
-            grouped[r["enemy"]].append(r)
-        if any(r["unsupported"] or r["errors"] for r in rows):
-            warnings.append("部分初筛战斗有未覆盖效果或计算失败")
+        if full_probe:
+            cache = None
+        session_cache = cache
+        if cache is None and not full_probe:
+            cache = reference_probe.ReferenceCache()
+        def references(indices):
+            pairs = [(i, e) for e in range(len(enemies)) for i in indices]
+            batch = dict(pairs=pairs, samples=probe, seed=initial_seed)
+            rows = run(batch) if cache is None else cache.fetch(batch, boards, run)
+            if any(r["unsupported"] or r["errors"] for r in rows):
+                warnings.append("部分初筛战斗有未覆盖效果或计算失败")
+            return rows
+
         compare = {}
         if formation_review:
             auto = timeline and estimate["hp"] == hero_hp.training_hp(state["run"]["day"])
-            compare = lineup_compare.compare(run, labels, enemies, samples, probe, seed,
-                                             rows, _weapon_counts(state, boards), boards, names,
+            weapons = _weapon_counts(state, boards)
+            def training(batch):
+                if (auto and session_cache is not None and batch.get("benchmark")
+                        and not batch.get("timeline") and batch["seed"] == initial_seed):
+                    return session_cache.training(batch, boards, estimate["hp"], run)
+                return run(batch)
+            def choose(ranked):
+                hand = dict(boards[0]).keys()
+                ids = [r["layout"] for r in ranked if dict(boards[r["layout"]]).keys() != hand]
+                keep = set(lineup_compare.diverse(ids, families, 24))
+                keep.add(0)
+                return [r for r in ranked if r["layout"] in keep]
+            def bound(first, costs):
+                return reference_probe.profile_bound(references, first, costs, boards, families, weapons, probe)
+            def preview(trials, formations):
+                if full_probe:
+                    return references(range(len(boards)))
+                return reference_probe.screen(references, trials, formations, boards,
+                                              families, weapons, probe)
+            compare = lineup_compare.compare(training, labels, enemies, samples, probe, seed,
+                                             preview, weapons, boards, names, packet=packet,
+                                             probe_seed=initial_seed,
+                                             bound=None if full_probe else (choose, bound),
                                              timeline=timeline, profile_hp=estimate["hp"] if auto else None,
                                              families=families)
         else:
+            grouped = defaultdict(list)
+            for r in references(range(len(boards))):
+                grouped[r["enemy"]].append(r)
             finals = [(li,i) for i in range(len(enemies)) for li in _finalists(grouped[i], boards, families)]
             validation = run(dict(pairs=finals, samples=samples, seed=seed+1013904223))
     reports = []
@@ -257,8 +301,11 @@ def simulate(state, *, limit=24, samples=16, seed=41813, timeout=80,
             reports.append(report)
             if any("error" in row or row["unsupported"] for row in report["results"]):
                 warnings.append("部分复测结果受未覆盖机制影响")
-    return dict(mode=pool["mode"], tested=len(boards), limit=limit, rosters=len({r for r, _ in families}),
+    result = dict(mode=pool["mode"], tested=len(boards), limit=limit, rosters=len({r for r, _ in families}),
                 total=search["total"], exhaustive=search["exhaustive"],
                 probe=probe, samples=samples, seed=seed, damage=estimate, comparison=compare,
                 reports=reports, warnings=list(dict.fromkeys(warnings)),
                 elapsed=round(time.monotonic()-start, 3))
+    if retain_packet and formation_review and timeline:
+        result["_packet"] = packet
+    return result

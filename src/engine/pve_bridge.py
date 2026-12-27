@@ -24,6 +24,7 @@ import damage_timeline
 import hero_hp
 from card_stats import _record
 import placements
+from reference_probe import ReferenceCache
 import simulation
 
 
@@ -65,10 +66,12 @@ def _snapshot(path, session):
 
 
 def _token(state):
-    # A heartbeat updates the timestamp without changing the committed layout.
+    # Transport sequence and capture time cannot change a battle. Keep card
+    # order, skills, counters, tags and all attributes in the fingerprint.
     payload = dict(state)
     if payload.get("source") == "coach_snapshot":
         payload.pop("t", None)
+        payload.pop("seq", None)
     return blake2s(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode(),
                    digest_size=10).hexdigest()
 
@@ -203,7 +206,8 @@ def _formation_summary(info, result, selected=None):
         raise ValueError("原位缺少完整的战斗对照，暂不推荐调整")
     groups = {g["name"]: g for g in data["groups"]}
     projected = result.get("basisHp",info["targetHp"]) != info["targetHp"]
-    verb = "达标" if projected else "击杀"
+    measured = projected and damage_timeline.requires_battle(data)
+    verb = "达标" if projected and not measured else "击杀"
     rows, candidates = [], {}
     for src in info["rows"]:
         row = dict(src, recommended=False)
@@ -250,8 +254,10 @@ def _formation_summary(info, result, selected=None):
             elif not kills and dealt != base["damage"]:
                 parts.append(f"伤害 {dealt-base['damage']:+g}")
             if pick["wins"] < base["wins"]:
+                row["reasonCode"] = "risk"
                 parts.append("参考野怪胜场下降")
             elif output(pick) > output(base) and pick.get("stable") is not True:
+                row["reasonCode"] = "uncertain"
                 parts.append("提升不够稳定，保留原位")
         moves = "  →  ".join(label + " " + "、".join(pick[k])
                               for k, label in (("off", "下"), ("on", "上")) if pick.get(k))
@@ -261,12 +267,14 @@ def _formation_summary(info, result, selected=None):
     leader = max(candidates, key=lambda i: output(candidates[i]))
     rows[leader-1]["recommended"] = True
     equipment = f" · {damage['items']} 件模拟装备" if damage.get("items") else ""
-    label = "参考血线" if projected else "同日估血" if info.get("autoHp") == info["targetHp"] else "自选靶血"
+    label = ("联动已复算" if measured else "参考血线") if projected else (
+        "同日估血" if info.get("autoHp") == info["targetHp"] else "自选靶血")
     notes = [f"{label} {info['targetHp']}{equipment} · 无防御靶 · 仅比较输出"]
     if "profile_ms" in base:
         notes.insert(0, f"按 {info['targetHp']}～{2 * info['targetHp']} 血五档综合推荐")
     notes += [w for w in result.get("warnings") or [] if "本机野怪压力测试" not in w]
     return dict(info, status="ready", rows=rows, samples=samples, basisHp=result.get("basisHp", info["targetHp"]),
+                healthReplayed=measured, showMessage=any("本机野怪压力测试" not in w for w in result.get("warnings", [])),
                 message=" · ".join(notes)[:125], **_counts(result))
 
 
@@ -287,6 +295,8 @@ def _cache_formation(info, result):
         if row["index"] != 1:
             groups.append(dict(name=row["name"], fast=pick, best=pick))
     frozen = dict(result["comparison"], groups=groups)
+    if not damage_timeline.requires_battle(frozen):
+        result.pop("_packet", None)
     return report, dict(result, comparison=frozen, basisHp=info["targetHp"])
 
 
@@ -318,27 +328,34 @@ def _summary(info, result):
             row["reason"] = "开战生命未能核实"
             continue
         row.update(win=base["win_pct"], wins=base["wins"], samples=result["samples"],
+                   reasonCode=entry.get("reasonCode", ""),
                    best=base["win_pct"], reason=entry.get("reason") or "保留原位")
         # Only the engine's paired comparison may recommend a different board.
         chosen = results.get(entry.get("recommended"))
         if not chosen or not _usable(chosen):
+            row["reasonCode"] = "unverified"
             row["reason"] = "推荐结果未核实，暂不建议调整"
         elif chosen["id"]:
             row.update(best=chosen["win_pct"], board=chosen["board"])
         elif not any(r.get("wins") for r in results.values() if _usable(r)):
             row["reason"] = "有效复测未见胜局，风险高"
     warnings = result.get("warnings") or []
-    return dict(info, status="ready", rows=rows, samples=result["samples"],
+    return dict(info, status="ready", rows=rows, samples=result["samples"], showMessage=bool(warnings),
                 message=" · ".join(warnings)[:125] or "模拟完成", **_counts(result))
 
 
 class Bridge:
     """One current event, one worker. All presentation changes stay on the poller."""
-    def __init__(self, path, session):
+    def __init__(self, path, session, wake=None):
         self.path = path
         self.session = session
+        self.wake = wake
+        self.report_id = 0
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.task = None
+        self.projecting = None
+        self.projections = {}
+        self.references = None
         self.event = self.token = self.requested = self.stamp = None
         self.dragging = False
         self.expires = 0
@@ -347,18 +364,71 @@ class Bridge:
 
     def _cancel(self):
         self.cached = None
+        self.references = None
+        self.projections.clear()
+        self._stop_projection()
         if self.task:
             cancel, future, _, _ = self.task
             cancel.set()
             future.cancel()
             self.task = None
 
+    def _submit(self, fn, *args):
+        future = self.pool.submit(fn, *args)
+        if self.wake is not None:
+            future.add_done_callback(lambda _: self.wake())
+        return future
+
+    def _stop_projection(self):
+        if self.projecting is not None:
+            future, cancel, _, _ = self.projecting
+            cancel.set()
+            future.cancel()
+            self.projecting = None
+
+    @staticmethod
+    def _project(result, hp, auto, cancel):
+        # The saved request includes the original inventory and calibration.
+        # A sale on the same page must not silently change this old report.
+        with battle_engine.worker(result["_packet"], [], timeout=60) as execute:
+            def run(batch):
+                if cancel.is_set():
+                    raise battle_engine.Superseded("血线已变化")
+                return execute(batch)
+            return damage_timeline.reproject(result["comparison"], hp, run=run,
+                                            seed=result["seed"]+1013904223, auto=auto)
+
+    def _show_target(self, hp, serial, comparison):
+        info = dict(self.info, targetHp=hp, rows=[dict(row, hp=hp) for row in self.info["rows"]])
+        result = dict(self.cached, comparison=comparison, damage=dict(self.cached["damage"], hp=hp))
+        report = _formation_summary(info, result)
+        report["reportId"] = self.report_id
+        if serial:
+            report["targetRequest"] = serial
+        self.info, self.output = info, report
+
+    def _target(self, hp, serial):
+        self._stop_projection()
+        original = self.cached["comparison"]
+        if hp == self.cached["basisHp"]:
+            comparison = original
+        elif hp in self.projections:
+            comparison = self.projections[hp]
+        elif damage_timeline.requires_battle(original):
+            cancel = Event()
+            future = self._submit(self._project, self.cached, hp, hp == self.info["autoHp"], cancel)
+            self.projecting = future, cancel, hp, serial
+            return
+        else:
+            comparison = damage_timeline.reproject(original, hp, auto=hp == self.info["autoHp"])
+        self._show_target(hp, serial, comparison)
+
     def close(self):
         self._cancel()
         self.pool.shutdown(wait=True, cancel_futures=True)
         battle_engine.close_idle_worker()
 
-    def _run(self, state, event, cancel, refine, target_hp, limit):
+    def _run(self, state, event, cancel, refine, target_hp, limit, references):
         def current():
             if cancel.is_set():
                 return False
@@ -369,12 +439,17 @@ class Bridge:
                 return False
         options = dict(limit=limit, samples=64, seed=75613) if refine else dict(simulation.DEFAULTS, limit=limit)
         result = simulation.simulate(state, **options, formation_review=target_hp is not None,
+                                     probe_seed=75613 if target_hp is not None else None,
+                                     cache=references, retain_packet=True, timeout=180 if limit>=256 else 90,
                                      target_hp=target_hp, current=current, timeline=target_hp is not None)
         return dict(result, limit=result.get("limit", limit))
 
-    def _observe(self):
+    def _observe(self, active=False):
         stamp = _read_frame_file(self.path.stat).st_mtime_ns
-        if stamp == self.stamp and self.expires - 17 <= time.time() <= self.expires:
+        # A hidden, completed HUD stops capturing for up to 15 s. Its previous
+        # heartbeat can already be 5 s old. Never compute from an expired input.
+        grace = 6 if not active and self.output["status"] == "ready" and not self.task and not self.projecting else 0
+        if stamp == self.stamp and self.expires - 17 <= time.time() <= self.expires + grace:
             return
         state = _snapshot(self.path, self.session)
         self.expires = state.get("t", 0) / 1000 + 15
@@ -398,12 +473,12 @@ class Bridge:
                 info = _information(state, key) if event else _idle()
                 self.info = self.output = info
                 self.event = event
-            self.token, self.state = token, state
+        self.token, self.state = token, state
         self.stamp = stamp
 
     def poll(self, command=""):
         try:
-            self._observe()
+            self._observe(bool(command))
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             self._cancel()
             self.event = self.token = self.requested = self.stamp = None
@@ -418,18 +493,23 @@ class Bridge:
         if formation and self.cached is not None and not self.task and argument:
             match = re.fullmatch(r"([1-9][0-9]{2,5})(?: ([1-9][0-9]{0,9}))?", argument)
             if match and int(match[1]) <= hero_hp.MAX_TARGET:
-                hp = int(match[1])
-                # Never open a worker here, even after 64 samples or a board change.
-                # Restore actual combat results when returning to the measured HP.
-                result = self.cached
-                if hp != result["basisHp"]:
-                    result = dict(result, comparison=damage_timeline.reproject(result["comparison"], hp),
-                                  damage=dict(result["damage"], hp=hp))
-                info = dict(self.info, targetHp=hp, rows=[dict(row, hp=hp) for row in self.info["rows"]])
-                self.output = _formation_summary(info, result)
-                if match[2]:
-                    self.output["targetRequest"] = int(match[2])
-                self.info = info
+                self._target(int(match[1]), int(match[2] or 0))
+        if self.projecting:
+            future, _, hp, serial = self.projecting
+            if not future.done():
+                return dict(self.output, status="running", targetPending=True,
+                            stale=self.dragging or self.requested != self.token,
+                            message="正在按新血量计算联动效果")
+            self.projecting = None
+            try:
+                comparison = future.result()
+                self._show_target(hp, serial, comparison)
+                if len(self.projections) >= 6:
+                    del self.projections[next(iter(self.projections))]
+                self.projections[hp] = comparison
+            except Exception:
+                self.output = dict(self.output, showMessage=True, targetFailed=serial,
+                                   message="新血量复测失败，显示上次结果")
         if self.dragging:
             return dict(self.output, stale=True, status="running" if self.task else self.output["status"],
                         message="等待物品落位")
@@ -445,7 +525,10 @@ class Bridge:
             if limit is None:
                 limit = 64 if refine else simulation.DEFAULTS["limit"]
             cancel = Event()
-            future = self.pool.submit(self._run, self.state, self.event, cancel, refine, target, limit)
+            if not self.references or self.references[0] != self.token:
+                self.references = self.token, ReferenceCache()
+            future = self._submit(self._run, self.state, self.event, cancel, refine, target, limit,
+                                  self.references[1])
             # Commit the new board token only with a valid replacement. A failed
             # retry after a sale must leave the old report visibly stale.
             self.task = cancel, future, self.token, refine
@@ -458,14 +541,17 @@ class Bridge:
                 result = future.result()
                 if formation:
                     self.output, self.cached = _cache_formation(self.info, result)
+                    self.projections.clear()
                 else:
                     self.output = _summary(self.info, result)
                 self.requested = token
+                self.report_id += 1
+                self.output["reportId"] = self.report_id
             except Exception as exc:
                 # Never put a traceback, file path or malformed engine response on the HUD.
                 reason = str(exc)[:90] if isinstance(exc, ValueError) else "模拟器暂不可用，请重试"
                 if self.output["status"] == "ready":
-                    self.output = dict(self.output, message="保留上次战报 · " + reason)
+                    self.output = dict(self.output, showMessage=True, message="保留上次战报 · " + reason)
                 else:
                     self.output = dict(self.info, status="error", message=reason)
         if self.task:
@@ -491,7 +577,7 @@ def serve(path, session):
             commands.put("stop")  # EOF also covers an abnormal parent exit.
 
     stream = sys.stdout
-    bridge = Bridge(path, session)
+    bridge = Bridge(path, session, wake=lambda: commands.put(""))
     Thread(target=read_commands, daemon=True).start()
     previous = None
     try:

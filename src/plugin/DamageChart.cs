@@ -7,7 +7,14 @@ using UnityEngine.UI;
 // No Update loop, per-point objects, bitmap uploads or combat work on drag.
 internal sealed class DamageChart : MaskableGraphic, IPointerDownHandler, IDragHandler, IPointerExitHandler
 {
-    internal const int Last=120;
+    // The cached series always covers 30 s. Only the viewport follows HP.
+    private const int Last=120;
+    internal const int MaxTicks=8;
+    internal int End { get; private set; } = Last;
+    private int tickStep=20;
+    internal int Intervals { get { return End/tickStep; } }
+    internal int Tick(int i) { return i==Intervals?End:i*tickStep; }
+    internal bool Clipped { get; private set; }
     internal static readonly Color32[] Ink={
         PveHud.Light, new Color32(114,195,253,255), new Color32(116,222,165,255)
     };
@@ -25,22 +32,41 @@ internal sealed class DamageChart : MaskableGraphic, IPointerDownHandler, IDragH
     {
         selected=view.Selected;
         target=view.DisplayHp;
-        long high=Math.Max(1,target);
+        bool atEnd=Cursor==End;
+        int latest=-1;
         for(int i=0;i<series.Length;i++)
         {
-            series[i]=view.Rows[i]?.Curve;
-            if(series[i]!=null) high=Math.Max(high,series[i][Last]);
+            var row=view.Rows[i];
+            var line=series[i]=row?.Curve;
+            if(line==null) continue;
+            // A mean curve can cross before or after the mean of individual
+            // kill times. Show both, and ignore stale times during HP edits.
+            for(int j=0;j<=Last;j++)
+                if(line[j]>=target) {latest=Math.Max(latest,j);break;}
+            if(!view.Adjusting && row.Kills>0 && row.Seconds>=0 && row.Seconds<=30)
+                latest=Math.Max(latest,(int)Math.Ceiling(row.Seconds*4));
         }
-        // Keep a little space for the HP label and round the top tick.
-        double unit=Math.Pow(10,Math.Floor(Math.Log10(high))-1);
-        Ceiling=(float)(Math.Ceiling(Math.Max(high*1.04,target*1.28)/unit)*unit);
+        End=latest<0?Last:Math.Max(1,latest);
+        Cursor=atEnd?End:Math.Min(Cursor,End);
+        // Whole seconds on ordinary fights, finer divisions for fast kills.
+        // Fold any short final interval into the preceding one.
+        tickStep=End<=4?1:End<=12?2:End<=28?4:End<=56?8:End<=84?12:End<=112?16:20;
+        long high=Math.Max(1,target);
+        foreach(var line in series) if(line!=null) high=Math.Max(high,line[End]);
+        // A fast build can keep scaling while another is still trying to
+        // finish. Bound the plot, not the numerical readout or the cache.
+        double top=Math.Min(high*1.04,target*2.0);
+        top=Math.Max(1,Math.Max(top,target*1.32));
+        double unit=Math.Pow(10,Math.Floor(Math.Log10(top))-1);
+        Ceiling=(float)(Math.Ceiling(top/unit)*unit);
+        Clipped=high>Ceiling;
         Readout?.Invoke(Cursor);
         SetVerticesDirty();
     }
 
     internal void Seek(int index)
     {
-        index=Math.Max(0,Math.Min(Last,index));
+        index=Math.Max(0,Math.Min(End,index));
         if(Cursor==index) return;
         Cursor=index;
         Readout?.Invoke(Cursor);
@@ -54,10 +80,10 @@ internal sealed class DamageChart : MaskableGraphic, IPointerDownHandler, IDragH
         var r=rectTransform.rect;
         if(r.width>0 && RectTransformUtility.ScreenPointToLocalPointInRectangle(
             rectTransform,e.position,e.pressEventCamera,out p))
-            Seek(Mathf.RoundToInt(Last*(p.x-r.xMin)/r.width));
+            Seek(Mathf.RoundToInt(End*(p.x-r.xMin)/r.width));
     }
     public void OnDrag(PointerEventData e) { OnPointerDown(e); }
-    public void OnPointerExit(PointerEventData e) { Seek(Last); }
+    public void OnPointerExit(PointerEventData e) { Seek(End); }
 
     private static void Box(VertexHelper v,float x0,float y0,float x1,float y1,Color32 color)
     {
@@ -75,10 +101,10 @@ internal sealed class DamageChart : MaskableGraphic, IPointerDownHandler, IDragH
         v.Clear();
         if(Ceiling<=0) return;
         var r=rectTransform.rect;
-        float dx=r.width/Last, dy=r.height/Ceiling;
-        for(int tick=0;tick<=6;tick++)
+        float dx=r.width/End, dy=r.height/Ceiling;
+        for(int tick=0;tick<=Intervals;tick++)
         {
-            float x=r.xMin+tick*r.width/6;
+            float x=r.xMin+Tick(tick)*dx;
             Box(v,x-.4f,r.yMin,x+.4f,r.yMax,Grid);
         }
         for(int tick=0;tick<=2;tick++)
@@ -93,26 +119,27 @@ internal sealed class DamageChart : MaskableGraphic, IPointerDownHandler, IDragH
             var line=series[i];
             if(line==null) continue;
             float w=i==selected?1.1f:.78f;
-            float start=r.xMin, y=r.yMin+line[0]*dy;
-            for(int j=1;j<=Last;j++)
+            float start=r.xMin, y=r.yMin+Mathf.Min(line[0],Ceiling)*dy;
+            for(int j=1;j<=End;j++)
             {
                 if(line[j]==line[j-1]) continue;
-                float x=r.xMin+j*dx, next=r.yMin+line[j]*dy;
+                float x=r.xMin+j*dx, next=r.yMin+Mathf.Min(line[j],Ceiling)*dy;
                 Box(v,start,y-w,x+w,y+w,Ink[i]);
                 Box(v,x-w,y-w,x+w,next+w,Ink[i]);
                 start=x; y=next;
+                if(line[j]>=Ceiling) break;
             }
-            if(start<r.xMax) Box(v,start,y-w,r.xMax,y+w,Ink[i]);
+            if(start<r.xMax && line[End]<Ceiling) Box(v,start,y-w,r.xMax,y+w,Ink[i]);
         }
         float hp=r.yMin+target*dy;
         for(float x=r.xMin;x<r.xMax;x+=8)
             Box(v,x,hp-.65f,Mathf.Min(x+4,r.xMax),hp+.65f,Threshold);
         float cursor=r.xMin+Cursor*dx;
-        if(Cursor!=Last) Box(v,cursor-.55f,r.yMin,cursor+.55f,r.yMax,Guide);
+        if(Cursor!=End) Box(v,cursor-.55f,r.yMin,cursor+.55f,r.yMax,Guide);
         for(int i=0;i<3;i++)
         {
             if(series[i]==null) continue;
-            float y=r.yMin+series[i][Cursor]*dy;
+            float y=r.yMin+Mathf.Min(series[i][Cursor],Ceiling)*dy;
             Box(v,cursor-2,y-2,cursor+2,y+2,Ink[i]);
         }
     }

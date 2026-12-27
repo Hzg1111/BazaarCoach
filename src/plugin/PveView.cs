@@ -14,7 +14,8 @@ internal sealed class PveView
             return Health > 0 ? "开战生命  " + Health : busy ? "开战生命  计算中…" : "开战生命  未核实";
         }
         internal double Win, Best;
-        internal string Name, Board, Reason, Estimate;
+        internal string Name, Board, Reason, ReasonCode, Estimate;
+        internal bool Explain { get { return ReasonCode=="risk" || ReasonCode=="uncertain" || ReasonCode=="unverified"; } }
         internal bool Recommended;
         internal double Damage, Seconds;
         internal int Kills;
@@ -40,7 +41,8 @@ internal sealed class PveView
     }
 
     internal string Status = "opening", Key = "", Message = "";
-    internal bool Stale;
+    internal bool Stale, ShowMessage, TargetPending, HealthReplayed;
+    internal int ReportId;
     internal int Day, Samples, Tested, Selected, Count, TargetHp, AutoHp, BasisHp;
     internal static readonly int[] Limits={24,64,128,256,512};
     internal static readonly string[] TierNames={"快速","标准","深入","精算","极限"};
@@ -72,7 +74,7 @@ internal sealed class PveView
     }
     internal bool ExpireTarget(float now)
     {
-        if(!Adjusting || now < targetDeadline) return false;
+        if(!Adjusting || TargetPending || now < targetDeadline) return false;
         DraftHp = 0;
         return true;
     }
@@ -102,6 +104,10 @@ internal sealed class PveView
         if (Status != "info" && Status != "running" && Status != "ready" &&
             Status != "idle" && Status != "error") Status = "error";
         Message = Clean(packet["message"]);
+        ShowMessage = (bool?)packet["showMessage"] == true;
+        ReportId = (int?)packet["reportId"] ?? 0;
+        TargetPending = (bool?)packet["targetPending"] == true;
+        HealthReplayed = (bool?)packet["healthReplayed"] == true;
         Stale = (bool?)packet["stale"] == true;
         Day = (int?)packet["day"] ?? 0;
         Samples = (int?)packet["samples"] ?? 0;
@@ -124,6 +130,7 @@ internal sealed class PveView
                     Samples = (int?)item["samples"] ?? Samples, Wins = (int?)item["wins"] ?? -1,
                     Win = Rate(item["win"]), Best = Rate(item["best"]),
                     Gain = Clean(item["gain"]),
+                    ReasonCode = Clean(item["reasonCode"]),
                     Reason = Clean(item["reason"]), Board = Clean(item["board"]), Estimate = Clean(item["estimate"]),
                     Recommended = IsFormation && (bool?)item["recommended"] == true,
                     Damage = (double?)item["damage"] ?? -1, Seconds = (double?)item["seconds"] ?? -1,
@@ -136,7 +143,7 @@ internal sealed class PveView
         bool changed = prior != Key || wasFormation != IsFormation;
         // Consecutive +/− taps can revisit the same HP while replies are still
         // in flight. Only the most recent tap can commit the displayed value.
-        if (changed || !HasCurve ||
+        if (changed || !HasCurve || (int?)packet["targetFailed"] == TargetRequest ||
             (TargetHp == DraftHp && (int?)packet["targetRequest"] == TargetRequest)) DraftHp = 0;
         if (changed || Current == null)
             Selected = !IsFormation && Rows[2] != null ? 2 : Rows[0] != null ? 0 : Rows[1] != null ? 1 : Rows[2] != null ? 2 : 0;
@@ -180,8 +187,10 @@ internal sealed class PveView
         get
         {
             if (Stale) return "调整前战报";
+            if (TargetPending) return "按新血量计算";
             if (Busy) return "正在模拟";
             if (ChangedTier) return "上次 "+Tested+" 套\n待重新模拟";
+            if (Projection && HealthReplayed) return "血量联动已复算\n每套 "+Samples+" 场";
             if (Projection) return BasisHp+" 血轨迹\n"+Samples+" 场估算";
             if (Status == "error") return "暂不可用";
             if (Status != "ready") return "手动模拟";

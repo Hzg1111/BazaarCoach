@@ -2,10 +2,11 @@
 from math import comb
 
 import damage_timeline
+import health_effects
 
 
 def valid(row):
-    return not (row["errors"] or row["unsupported"] or "X" in row["outcomes"])
+    return not (row.get("screened") or row["errors"] or row["unsupported"] or "X" in row["outcomes"])
 
 
 def speed_key(row):
@@ -13,13 +14,29 @@ def speed_key(row):
     return (-kills, row.get("profile_ms", row["killMs"]) if kills else -row["offense"])
 
 
-def _profiles(rows, hp, samples):
+def _profiles(rows, hp, samples, *, dependent=(), run=None, seed=None, bound=None):
     """Never compare a multi-threshold time against a single kill time."""
     eligible = [r for r in rows if valid(r) and not r["storm"]]
-    costs = [damage_timeline.profile(r.get("timelines"), samples, hp) for r in eligible]
-    if any(c is None for c in costs):
+    direct = [r for r in eligible if r.get("layout") in dependent]
+    costs = {}
+    if (bound and len(direct) >= 64 and len(direct) == len(eligible)
+            and valid(rows[0]) and not rows[0]["storm"]):
+        choose, prove = bound
+        first = choose(sorted(direct, key=speed_key))
+        costs = damage_timeline.measured_profiles(first, hp, samples, run, seed)
+        skip = prove(first, costs) if 0 in costs else None
+        first_ids = {r["layout"] for r in first}
+        direct = [r for r in direct if r["layout"] not in first_ids]
+    else:
+        skip = None
+    if direct:
+        costs.update(damage_timeline.measured_profiles(direct, hp, samples, run, seed, skip))
+    timings = [(r, costs[r["layout"]] if r.get("layout") in dependent else
+                damage_timeline.profile(r.get("timelines"), samples, hp))
+               for r in eligible if valid(r)]
+    if any(times is None for _, times in timings):
         return
-    for row, times in zip(eligible, costs):
+    for row, times in timings:
         row["profile"] = times
         row["profile_ms"] = sum(times) / samples
 
@@ -109,6 +126,10 @@ def extra_slots(count):
     return sum(count > n for n in (64, 128, 256))
 
 
+def swap_budget(count):
+    return 3 + extra_slots(count)
+
+
 def diverse(ranked, families, budget, *, priority=()):
     """Use each changed roster once. Rotate damage sources before supports.
 
@@ -166,7 +187,8 @@ def _same_fight(base, other, refs, others):
 
 
 def compare(run, names, enemies, samples, probe, seed, preview,
-            weapon_counts, review_boards, source_names, *, timeline=False, profile_hp=None, families=None):
+            weapon_counts, review_boards, source_names, *, timeline=False, profile_hp=None, families=None,
+            packet=None, bound=None, probe_seed=None):
     """Shortlist for both damage and survival, using only owned equipment."""
     count = len(names)
     target = len(enemies)
@@ -174,15 +196,29 @@ def compare(run, names, enemies, samples, probe, seed, preview,
         raise ValueError("站位和物品来源不符")
     formations = _formation_groups(review_boards)
     original = dict(review_boards[0])
+    dependent = health_effects.dependent_layouts(packet) if timeline and packet else set()
+    probe_seed = seed if probe_seed is None else probe_seed
 
     # Run offense probes for *all* candidates, not just winners against monsters.
     batch = dict(pairs=[[i,target] for i in range(count)], samples=probe,
-                 seed=seed, benchmark=True)
+                 seed=probe_seed, benchmark=True)
     if profile_hp:
         batch.update(timeline=True, previewHp=2 * profile_hp, samples=min(6, probe))
-    trials = run(batch)
+    if profile_hp and dependent:
+        # HP-dependent trials already fight to the actual kill at every level.
+        # Their probes never need the post-kill extension or its JSON trace.
+        regular = [pair for pair in batch["pairs"] if pair[0] not in dependent]
+        exact = [pair for pair in batch["pairs"] if pair[0] in dependent]
+        trials = run(dict(batch, pairs=regular)) if regular else []
+        trials = sorted([*trials, *run(dict(pairs=exact, samples=batch["samples"],
+                                             seed=probe_seed, benchmark=True))],
+                        key=lambda row: row["layout"])
+    else:
+        trials = run(batch)
     if profile_hp:
-        _profiles(trials, profile_hp, batch["samples"])
+        _profiles(trials, profile_hp, batch["samples"], dependent=dependent, run=run, seed=probe_seed, bound=bound)
+    if callable(preview):
+        preview = preview(trials, formations)
     checks = {i:[] for i in range(count)}
     for row in preview:
         checks[row["layout"]].append(row)
@@ -194,7 +230,9 @@ def compare(run, names, enemies, samples, probe, seed, preview,
              and valid(trials[i]) and not trials[i]["storm"]}
 
     def rank(i):
-        return (field[i][0] > field.get(0, (0,))[0], speed_key(trials[i]), field[i])
+        # Weapon routes use sets. Break exact ties independently of how many
+        # slower candidates were eliminated before this comparison.
+        return (field[i][0] > field.get(0, (0,))[0], speed_key(trials[i]), field[i], i)
 
     selected = {0}
     for group in formations:
@@ -211,7 +249,7 @@ def compare(run, names, enemies, samples, probe, seed, preview,
         if field[safe][0] < field[fast[0]][0]:
             priority.append(safe)
         if swap:
-            selected.update(diverse(fast, families, 3 + extra_slots(count), priority=priority))
+            selected.update(diverse(fast, families, swap_budget(count), priority=priority))
         else:
             selected.update(diverse(fast, None, 2 + int(count>128), priority=priority))
     for group in _weapon_groups(weapon_counts, count):
@@ -226,7 +264,7 @@ def compare(run, names, enemies, samples, probe, seed, preview,
         batch["timeline"] = True
     bench = run(batch)
     if profile_hp:
-        _profiles(bench, profile_hp, samples)
+        _profiles(bench, profile_hp, samples, dependent=dependent, run=run, seed=validation_seed)
     pairs = [[i,e] for i in sorted(selected) for e in range(target)]
     tested = {(r["layout"],r["enemy"]):r
               for r in run(dict(pairs=pairs, samples=samples, seed=validation_seed))}
@@ -242,6 +280,8 @@ def compare(run, names, enemies, samples, probe, seed, preview,
                            per_enemy=[r["outcomes"].count("W") for r in checks[i]])
         if timeline:
             measured[i]["timelines"] = row.get("timelines")
+            if i in dependent:
+                measured[i]["health_dependent"] = True
         if "profile_ms" in row:
             measured[i]["profile_ms"] = row["profile_ms"]
         current = dict(review_boards[i])

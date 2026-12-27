@@ -11,13 +11,14 @@ from itertools import chain, combinations, islice, zip_longest
 from random import Random
 
 import client_text
+import count_search
 import formation
 import placement_effects
 
 
 _WIDTH = {"Small": 1, "Medium": 2, "Large": 3}
 _STASH = 10
-_Links = namedtuple("_Links", "targets weapons ammo single edges reloads flanks bonus filtered split attack broad")
+_Links = namedtuple("_Links", "targets weapons ammo single edges reloads flanks bonus filtered split attack broad counts")
 
 
 def _width(card):
@@ -158,13 +159,40 @@ def _pack(ids, widths, start):
     return tuple(result)
 
 
-def _nearby(hand, widths, start):
-    for distance in range(1, len(hand)):
+def _nearby(hand, widths, start, original=None):
+    """Exchange each pair once. Alternate the flanks and adjacent cards.
+
+    Keep gaps between positions when swapping a pair on a partially filled
+    board. A swap of equal-width items must not move a third item.
+    """
+    gaps = []
+    if original:
+        packed = _pack(hand, widths, start)
+        if packed != tuple(original):
+            gaps = [slot - pos for (_, slot), (_, pos) in zip(original, packed)]
+    n = len(hand)
+    for step in range(n - 1):
+        distance = step // 2 + 1 if step % 2 else n - 1 - step // 2
         for i in range(len(hand) - distance):
             order = hand.copy()
             j = i + distance
             order[i], order[j] = order[j], order[i]
-            yield _pack(order, widths, start)
+            layout = _pack(order, widths, start)
+            if gaps:
+                layout = tuple((key, pos + gap) for (key, pos), gap in zip(layout, gaps))
+            yield layout
+
+
+def _round_robin(streams):
+    """Pull one layout at a time. A quick-pass cutoff cannot skip a pending swap."""
+    while streams:
+        active = []
+        for stream in streams:
+            layout = next(stream, None)
+            if layout is not None:
+                active.append(stream)
+                yield layout
+        streams = active
 
 
 def _turnover(hand, stash, widths, low, capacity):
@@ -322,14 +350,15 @@ def _position_rules(entry):
             yield "required", req.get("Subject") or {}
 
 
-def _links(state, ids, hand):
+def _links(state, ids, hand, widths=None):
     """Read active tiers, enchants and skill effects once for the candidate search."""
     selected = set((state.get("state") or {}).get("selection") or ())
     owned = {c["id"]: c for c in state["cards"] if c.get("owner") == "player"
              and c.get("id") not in selected and (c.get("id") in ids or c.get("type") == "Skill")}
     entries = [(source, entry) for source, card in sorted(owned.items())
                for entry in formation._entries(card)
-               if entry.get("WorksIn") != "OutOfCombatOnly" and entry.get("ActiveIn") != "StashOnly"]
+               if entry.get("WorksIn") != "OutOfCombatOnly" and entry.get("ActiveIn") != "StashOnly"
+               and (entry.get("Trigger") or {}).get("$type") not in placement_effects._OUTSIDE]
     # An unconditional skill can grant a tag to whichever item is now first
     # or last. The live tag on the former recipient must not follow that item.
     grants = [set(), set()]
@@ -344,11 +373,13 @@ def _links(state, ids, hand):
             grants[ends.index(rule["TargetMode"])].update(action.get("Tags") or ())
 
     targets, weapons, ammo, single, attack = {}, set(), set(), set(), set()
+    intrinsic = {}
     for key in ids:
         card = owned[key]
         data = client_text.record(card)
         extra = (data.get("Enchantments") or {}).get(card.get("enchant")) or {}
         native = set(data.get("Tags") or ()) | set(extra.get("Tags") or ())
+        intrinsic[key] = native
         tags = native | set(card.get("tags") or ())
         if hand and data:
             for side, end in enumerate((hand[0], hand[-1])):
@@ -441,8 +472,9 @@ def _links(state, ids, hand):
                 current = {k: v for k, v in eligible.items() if k in hand}
                 if len(current) > 1 and (source in hand or source not in targets):
                     filtered.append((side, current))
+    counts = count_search.requirements(entries, owned, targets, widths, intrinsic) if widths else ()
     return _Links(targets, weapons, ammo, single, edges, reloads, flanks, bonus, filtered, split,
-                  frozenset(attack), broad)
+                  frozenset(attack), broad, counts)
 
 
 def output_ids(state):
@@ -726,19 +758,23 @@ def _link_signature(layout, widths, links):
     return frozenset(effects)
 
 
-def _deepen(seen, add, linked, links, hand, stash, widths, start, low, capacity, available, limit):
+def _deepen(seen, add, linked, nearby, direct, links, hand, stash, widths,
+            start, low, capacity, available, limit):
     """Extend the fixed quick prefix with new rosters and distinct trigger targets."""
     rng = Random(572)
     original = frozenset(hand)
     known, uses, signatures = Counter(), Counter(), set()
     positional = links.edges or links.broad or any(links.flanks) or any(links.bonus)
 
-    def offer(layout, baseline=False):
+    def offer(layout, baseline=False, simple=False):
         order = tuple(k for k, _ in layout)
         members = frozenset(order)
         if positional:
             signature = members, _link_signature(layout, widths, links)
-            if not baseline and signature in signatures:
+            # A pair exchange can change same-tick order, a socket effect,
+            # or the enemy's targets even when our own links look identical.
+            # Let the full effect key in add() decide these bounded trials.
+            if not baseline and not simple and signature in signatures:
                 return
             signatures.add(signature)
         if not baseline and not add(layout):
@@ -747,6 +783,7 @@ def _deepen(seen, add, linked, links, hand, stash, widths, start, low, capacity,
         uses[0, order[0]] += 1
         uses[1, order[-1]] += 1
         uses.update(zip(order, order[1:]))
+        return True
 
     for layout in seen:
         if layout:
@@ -759,7 +796,6 @@ def _deepen(seen, add, linked, links, hand, stash, widths, start, low, capacity,
         for left in range(low, low + capacity - filled + 1):
             yield _pack(hand, widths, left)
         yield from linked
-        yield from _nearby(hand, widths, start)
         yield _pack(reversed(hand), widths, start)
         yield from _draw(hand, widths, low, capacity, [filled], 128, Random(361))
 
@@ -777,8 +813,20 @@ def _deepen(seen, add, linked, links, hand, stash, widths, start, low, capacity,
         order = _connect(order, links, original, uses, alternate)
         offer(_pack(order, widths, min(start, low + capacity - used)))
 
-    rearrange(10)
+    def advance(stream):
+        for layout in stream:
+            if offer(layout, simple=True):
+                return True
+        return False
+
+    # Resume the quick pass instead of discarding the remaining swaps.
+    # Interleave them with new output cores so neither an inventory of
+    # ten reserves nor a long sequence of linked orders crowds out the rest.
     if not stash or len(seen) >= limit:
+        for layout in nearby:
+            if len(seen) >= limit:
+                return
+            offer(layout, simple=True)
         rearrange(24)
         return
     keep, incoming = _subsets(hand, widths), _subsets(stash, widths)
@@ -792,12 +840,28 @@ def _deepen(seen, add, linked, links, hand, stash, widths, start, low, capacity,
         if fill != full:
             orders = islice(orders, min(64, 8 + len(known) // 4))
         for order in orders:
-            rearrange(min(24, 8 + len(seen) // 12))
+            advance(direct)
             if len(seen) >= limit:
                 return
+            # Keep at least seven in ten placements on different rosters
+            # while the pool is large enough. Once it runs out, finish all
+            # pending single exchanges before repeating a reserve roster.
+            if len(seen) - len(known) < (len(seen) + 1) * 3 // 10:
+                if not advance(nearby):
+                    rearrange(min(24, 8 + len(seen) // 12))
+            if len(seen) >= limit:
+                return
+            if frozenset(order) in known:
+                continue
             propose(order)
             if len(seen) >= limit:
                 return
+
+    # Small pools can exhaust their new rosters before all moves were tried.
+    for layout in chain(nearby, direct):
+        if len(seen) >= limit:
+            return
+        offer(layout, simple=True)
 
     # Revisit a full roster only for a distinct link or first/last recipient.
     # Limit repeat visits even when random rolls make two trials look different.
@@ -878,7 +942,7 @@ def generate(state, limit=64, *, enemies=()):
 
         # Keep one deterministic stream across depths, even when a larger
         # tier can exhaust all legal layouts.
-        sample = min(24, limit)
+        sample = 24
         rng = Random(838)
         all_layouts = _draw(ids, widths, low, capacity, available, sample, rng)
         stash.sort()
@@ -888,20 +952,21 @@ def generate(state, limit=64, *, enemies=()):
             # Keep early positions for a sole-weapon seed, a reload seed and
             # a pure rearrangement. Cover each replaceable card before the
             # remaining random and guided candidates compete for the budget.
-            links = _links(state, ids, hand)
+            links = _links(state, ids, hand, widths)
             result["outputs"] = sorted(links.attack)
+            unlocks = count_search.seeds(links.counts, original, _direct_swaps(original, stash, widths),
+                                         stash, widths, links.attack, low, capacity, fills.start, _pack)
             guided = _guided(links, ids, hand, widths, start, low, capacity)
             linked = _linked_orders(hand, widths, start, links)
-            nearby = _nearby(hand, widths, start)
+            nearby = _nearby(hand, widths, start, original)
             replacements = _replacement_seeds(state, hand, stash, widths, low, capacity)
             turnover = _turnover(hand, stash, widths, low, capacity)
-            moves = islice((x for x in linked if x not in seen), 4)
+            moves = islice((x for x in linked if x not in seen), 3)
             # Reserve room for synergies and cross-size exchanges. Keep the
             # exact one-for-one trials ahead of repacked arrangements.
-            # Leave room for an actual move even on very small searches.
-            seeds = islice(guided, min(2, max(0, sample - 4)))
-            early = chain(islice(direct, max(1, sample - 10)), seeds, moves,
-                          islice(nearby, 1), islice(turnover, 2), direct)
+            early = chain(islice(unlocks, 3), islice(direct, sample - 10), islice(guided, 2),
+                          islice(nearby, 1), islice(moves, 2), islice(nearby, 1), moves,
+                          islice(turnover, 2), direct)
             streams = [
                 turnover, linked,
                 guided, guided,
@@ -912,13 +977,16 @@ def generate(state, limit=64, *, enemies=()):
                 _draw(hand, widths, low, capacity, [len(occupied)], sample, rng),
                 all_layouts,
             ]
-            remaining = chain(early, chain.from_iterable(zip_longest(*streams)))
+            remaining = chain(early, _round_robin(streams))
         for layout in remaining:
             add(layout)
-            if len(seen) >= sample:
+            if len(seen) >= min(sample, limit):
                 break
         if total > sample and limit > sample:
-            _deepen(seen, add, linked, links, hand, stash, widths, start, low, capacity, available, limit)
+            for layout in islice(unlocks, 8):
+                add(layout)
+            _deepen(seen, add, linked, nearby, direct, links, hand, stash, widths,
+                    start, low, capacity, available, limit)
             if total <= limit:
                 for layout in _draw(ids, widths, low, capacity, available, limit, rng):
                     add(layout)

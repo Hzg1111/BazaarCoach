@@ -6,7 +6,23 @@ internal sealed class ReportPage
 {
     private readonly JToken run, state, hero;
     private readonly JObject[] choices;
-    private JObject pending;
+    private JObject pending, confirmed, measured, latest;
+    private int measuredReport;
+
+    // The latest capture and the input of a successful simulation are
+    // different when cards move during a run, or a manual retry fails.
+    internal void Observe(JObject frame) { latest = frame; }
+    internal bool Changed { get { return latest != null && !SameBoard(latest); } }
+    internal void Commit(int reportId)
+    {
+        if (reportId <= measuredReport || confirmed == null) return;
+        measured = confirmed;
+        measuredReport = reportId;
+    }
+    internal bool SameBoard(JObject frame)
+    {
+        return measured != null && JToken.DeepEquals(measured,frame);
+    }
 
     // A move can change sockets first and deliver the resulting aura attributes
     // on the next server update. Only explicit simulations use this check.
@@ -16,6 +32,7 @@ internal sealed class ReportPage
     {
         if (pending == null || !Matches(frame)) return false;
         bool same = JToken.DeepEquals(pending, frame);
+        if (same) confirmed = frame;
         pending = same ? null : frame;
         return same;
     }

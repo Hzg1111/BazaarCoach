@@ -284,7 +284,12 @@ public sealed class CombatEngine
         _run = run;
         _rules = rules;
         _player = run.Player;
-        _opponent = run.Opponent;
+        // A shop has no opponent. Keep an empty inventory for internal aura
+        // iteration only. Targeting through IRun must still see no opponent
+        // so enemy-dependent values use their template defaults in the shop.
+        _opponent = run.Opponent ?? (rules.RunPhase
+            ? new Combatant { CombatantId = ECombatantId.Opponent }
+            : throw new ArgumentException("A fight requires an opponent", nameof(run)));
         if (rules.TrainingTimeline && !_opponent.IsMonsterBoard) DamageTimeline = new();
         _random = new Random(seed);
         _run.SetRandom(_random);
@@ -293,6 +298,9 @@ public sealed class CombatEngine
     // Read-only observation at the first fold, before any opening procs deal damage.
     public int OpeningOpponentHealth { get; private set; }
     internal List<long>? DamageTimeline { get; }
+    // Batched scores need the damage ledger and coverage, but no event graph.
+    // Offline timing probes still capture interactions even in summary mode.
+    internal bool CaptureInteractions { get; init; } = true;
 
     public CombatResult Run()
     {
@@ -1879,29 +1887,42 @@ public sealed class CombatEngine
 
     internal void RecordEffectExecution(string action, CardInstance source,
                                         CardInstance target)
-        => _effectExecutions.Add(new EffectExecutionSample(
+    {
+        if (!CaptureInteractions) return;
+        _effectExecutions.Add(new EffectExecutionSample(
             _nowMs / _rules.FrameMs, EndpointKey(source), action, EndpointKey(target)));
+    }
 
     internal void RecordEffectExecution(string action, CardInstance source,
                                         Combatant target)
-        => _effectExecutions.Add(new EffectExecutionSample(
+    {
+        if (!CaptureInteractions) return;
+        _effectExecutions.Add(new EffectExecutionSample(
             _nowMs / _rules.FrameMs, EndpointKey(source), action, EndpointKey(target)));
+    }
 
     internal void RecordCardInteraction(string kind, CardInstance source,
                                         CardInstance target, int amount, string detail)
-        => _interactions.Add(new InteractionEvent(_nowMs, kind, Endpoint(source),
-                                                  Endpoint(target), amount, detail));
+    {
+        if (!CaptureInteractions) return;
+        _interactions.Add(new InteractionEvent(_nowMs, kind, Endpoint(source), Endpoint(target), amount, detail));
+    }
 
     internal void RecordPlayerInteraction(string kind, CardInstance source,
                                           Combatant target, int amount, string detail)
-        => _interactions.Add(new InteractionEvent(_nowMs, kind, Endpoint(source),
-                                                  Endpoint(target, detail), amount, detail));
+    {
+        if (!CaptureInteractions) return;
+        _interactions.Add(new InteractionEvent(_nowMs, kind, Endpoint(source), Endpoint(target, detail), amount, detail));
+    }
 
     private void Record(string kind, Combatant side, int amount, string detail,
                         CardInstance? card = null)
-        => _events.Add(new CombatEvent(_nowMs, kind, SideIndex(side),
-                                       card?.LeftSocketId is { } socket ? (int)socket : -1,
-                                       amount, detail));
+    {
+        if (!CaptureInteractions) return;
+        _events.Add(new CombatEvent(_nowMs, kind, SideIndex(side),
+                                    card?.LeftSocketId is { } socket ? (int)socket : -1,
+                                    amount, detail));
+    }
 
     /// <summary>
     /// Snapshots both sides if anything moved since the last snapshot. Called at
@@ -2433,7 +2454,9 @@ public sealed class CombatEngine
 
         var queued = new List<QueuedEffect>();
         var quests = new List<(CardInstance Card, TQuestEntry Entry)>();
-        foreach (var card in cards.ToList())
+        // A trigger index entry is already a snapshot. Replacement or
+        // enchantment invalidates the index, never the list being traversed.
+        foreach (var card in cards as List<CardInstance> ?? cards.ToList())
         {
             if (card.State != ECardState.Alive) continue;
             // Quest entries have no ActiveIn flag. A stored Blank Slate
@@ -2549,8 +2572,11 @@ public sealed class CombatEngine
     }
 
     private void RecordAbilityExecution(CardInstance host, TCardAbility ability)
-        => _abilityExecutions.Add(new AbilityExecutionSample(
+    {
+        if (!CaptureInteractions) return;
+        _abilityExecutions.Add(new AbilityExecutionSample(
             _nowMs / _rules.FrameMs, EndpointKey(host), ability.Id, ability.Priority));
+    }
 
     /// <summary>
     /// The server serializes effect executions through one lane per ability:
@@ -2784,8 +2810,9 @@ public sealed class CombatEngine
     /// listened for Health changes, and the potion fired for 1 instead of the 201
     /// it hit for live.
     /// </summary>
-    private HashSet<Type>? _liveTriggers;
+    private Dictionary<Type, List<CardInstance>>? _liveTriggers;
     private readonly HashSet<Type> _stashTriggers = new();
+    private bool _scanListeners;
 
     internal void AbilitiesChanged()
     {
@@ -2797,32 +2824,40 @@ public sealed class CombatEngine
     {
         if (_liveTriggers is null)
         {
-            var types = new HashSet<Type>();
+            var types = new Dictionary<Type, List<CardInstance>>();
             _stashTriggers.Clear();
-            void Include(TTriggerBase? trigger, bool stored = false)
+            _scanListeners = _rules.RunPhase;
+            void Include(CardInstance card, TTriggerBase? trigger, bool stored = false)
             {
                 if (trigger is TTriggerOr group)
                 {
-                    foreach (var child in group.Triggers) Include(child, stored);
+                    foreach (var child in group.Triggers) Include(card, child, stored);
                 }
                 else if (trigger is not null)
                 {
-                    types.Add(trigger.GetType());
-                    if (stored) _stashTriggers.Add(trigger.GetType());
+                    var type = trigger.GetType();
+                    if (stored) _stashTriggers.Add(type);
+                    if (!types.TryGetValue(type, out var listeners)) types[type] = listeners = new();
+                    // Preserve board order. Multiple abilities or OR branches
+                    // on this host must not dispatch its entire ability set twice.
+                    if (listeners.Count == 0 || listeners[^1] != card) listeners.Add(card);
                 }
             }
             foreach (var card in PassiveCards())
             {
+                // Quest rewards can change while the completion event is
+                // dispatching. Keep their original live ability lookup.
+                if (card.QuestEntries.Count != 0 || card.Owner is null) _scanListeners = true;
                 bool stored = !_rules.RunPhase && card.Section == EInventorySection.Stash;
                 foreach (var ability in card.GetActiveAbilities())
                     if (!stored || WorksHere(card, ability.ActiveIn) && ability.WorksIn != EEffectWorksIn.OutOfCombatOnly)
-                        Include(ability.Trigger, stored);
+                        Include(card, ability.Trigger, stored);
                 if (!stored)
-                    foreach (var entry in card.QuestEntries) Include(entry.Trigger);
+                    foreach (var entry in card.QuestEntries) Include(card, entry.Trigger);
             }
             _liveTriggers = types;
         }
-        return _liveTriggers.Contains(wanted);
+        return _liveTriggers.ContainsKey(wanted);
     }
 
     private int _notifyDepth;
@@ -2890,12 +2925,20 @@ public sealed class CombatEngine
         _notifyDepth++;
         try
         {
-            // e.g. The Tome of Yyahan hears a reagent transform even in
-            // storage. Avoid scanning the bench for unrelated messages.
-            var listeners = scope.Audience is { } side ? AudienceCards(side) : AllCards();
-            if (_stashTriggers.Contains(typeof(TTrigger)))
-                listeners = scope.Audience is { } audience
-                    ? listeners.Concat(audience.StashInventory.Cards) : PassiveCards();
+            IEnumerable<CardInstance> listeners;
+            if (_scanListeners)
+            {
+                listeners = scope.Audience is { } side ? AudienceCards(side) : AllCards();
+                if (_stashTriggers.Contains(typeof(TTrigger)))
+                    listeners = scope.Audience is { } audience
+                        ? listeners.Concat(audience.StashInventory.Cards) : PassiveCards();
+            }
+            else
+            {
+                listeners = _liveTriggers![typeof(TTrigger)];
+                if (scope.Audience is { } side)
+                    listeners = listeners.Where(c => ReferenceEquals(c.Owner, side));
+            }
             RunListeners(listeners,
                 (ability, listener) => MatchesTrigger<TTrigger>(ability.Trigger, listener, scope),
                 scope.SourceCard ?? scope.SubjectCard ?? scope.TargetCard,

@@ -291,6 +291,58 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(self.client.poll("refresh " + key)["status"], "info")
             run.assert_called_once()
 
+    def test_restoring_the_exact_board_keeps_full_report(self):
+        key = self.client.poll()["key"]
+        request = "refresh " + key + " limit=24"
+        with patch.object(simulation, "simulate", side_effect=simulated_formation) as run:
+            for samples in (16,64):
+                self.client.poll(request)
+                self.client.task[1].result(timeout=2)
+                original = self.client.poll()
+                self.assertEqual(original["samples"], samples)
+            self.state["cards"][0]["socket"] = "Socket_1"
+            self.publish()
+            self.assertTrue(self.client.poll()["stale"])
+            self.state["cards"][0]["socket"] = "Socket_3"
+            self.publish()
+            restored = self.client.poll(request)
+            self.assertFalse(restored["stale"])
+            self.assertEqual((restored["samples"], restored["rows"]), (64, original["rows"]))
+            self.assertEqual(run.call_count, 2)
+            self.state["cards"][0]["enchant"] = "Fiery"
+            self.publish()
+            self.assertTrue(self.client.poll()["stale"])
+
+    def test_health_target_runs_in_background_once_then_restores(self):
+        from threading import Event
+        key = self.client.poll()["key"]
+        request = "refresh " + key
+        with patch.object(simulation, "simulate", side_effect=simulated_formation):
+            self.client.poll(request)
+            self.client.task[1].result(timeout=2)
+            original = self.client.poll()
+        cached = self.client.cached["comparison"]
+        cached["base"]["health_dependent"] = True
+        gate = Event()
+        def measure(*args):
+            self.assertTrue(gate.wait(2))
+            return cached
+        with patch.object(self.client, "_project", side_effect=measure) as work:
+            pending = self.client.poll(request+" 1100 1")
+            self.assertTrue(pending["targetPending"])
+            self.assertEqual(pending["status"], "running")
+            gate.set()
+            self.client.projecting[0].result(timeout=2)
+            self.assertEqual(self.client.poll()["targetHp"], 1100)
+            self.assertEqual(self.client.poll(request+" 550 2")["rows"], original["rows"])
+            self.assertEqual(self.client.poll(request+" 1100 3")["targetRequest"], 3)
+            self.assertEqual(work.call_count, 1)
+            self.state["run"]["hour"] += 1
+            self.publish()
+            self.client.poll()
+            self.assertEqual(self.client.projections, {})
+            self.assertIsNone(self.client.references)
+
     def test_incomplete_presets_do_not_get_invented_odds(self):
         self.state["cards"][-1]["type"] = "CombatEncounter"
         self.publish()
