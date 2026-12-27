@@ -40,6 +40,14 @@ public sealed record CombatRules
     /// </summary>
     public bool ResolvePostFightRewards { get; init; } = true;
 
+    // Forecasts only consume the end state, output totals and coverage. Diagnostic
+    // callers keep the full frame-by-frame samples and the ordinary frame loop.
+    internal bool SummaryOnly { get; init; }
+
+    // Opt-in for training benchmarks only. Keep the normal end-of-fight result
+    // and record a sparse cumulative damage curve from the same simulation.
+    internal bool TrainingTimeline { get; init; }
+
     /// <summary>
     /// Haste never runs an item faster than one use per this many milliseconds.
     /// Live, a 1-second item under Haste still advances 50ms a frame (543 of 543

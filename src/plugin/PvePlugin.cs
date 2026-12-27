@@ -21,10 +21,11 @@ public sealed class PvePlugin : BaseUnityPlugin
     private RuntimePaths paths;
     private ReleaseUpdates updates;
     private Key shortcut;
-    private ConfigEntry<int> reportScale;
+    private ConfigEntry<int> reportScale, searchLimit;
     private BaseUnityPlugin bpp;
     private string session, pendingKey;
     private float captureAt;
+    private const float ConfirmDelay = .25f;
     private long pendingTicket;
     private bool shown, animating, stopped;
     private float dockAt, hiddenUntil, deadline;
@@ -56,6 +57,9 @@ public sealed class PvePlugin : BaseUnityPlugin
                 new AcceptableValueList<string>("F9","F1","F2","F3","F4","F5","F6",
                     "F7","F8","F10","F11","F12"))).Value;
         shortcut=(Key)Enum.Parse(typeof(Key),configured);
+        searchLimit=Config.Bind("Simulation","CandidateLimit",24,
+            new ConfigDescription("站位和野怪模拟的候选上限，可在战报左下角切换。",
+                new AcceptableValueList<int>(PveView.Limits)));
         reportScale=Config.Bind("Display","ReportScale",ReportSize.Default,
             new ConfigDescription("战报缩放百分比，点击标题栏的百分比恢复默认。Report size in percent.",
                 new AcceptableValueRange<int>(ReportSize.Min,ReportSize.Max)));
@@ -119,12 +123,23 @@ public sealed class PvePlugin : BaseUnityPlugin
             if(animating) animating=hud.Animate(now);
             if(session==null) return;
             if(!shown && now>=hiddenUntil) { Release(); return; }
+            if(shown && view.ExpireTarget(now)) hud.Paint(view);
+            if(page.Reading)
+            {
+                if(now>=deadline) { ReportError("牌面仍在变化，落位后请重试。"); return; }
+                if(now<captureAt) return;
+                var read=CoachSnapshot.Capture();
+                if(!CheckPage(read)) return;
+                if(!page.ConfirmRead(read)) { captureAt=now+ConfirmDelay; return; }
+                pendingTicket=Publish(read);
+                captureAt=now+.60f;
+            }
             if(now>=captureAt)
             {
                 var frame=CoachSnapshot.Capture();
                 if(!CheckPage(frame)) return;
                 captureAt=now+.60f;
-                // Preserve the exact input frame through cold starts and slow writes.
+                // Don't overwrite a confirmed input during cold starts or slow writes.
                 if(view.Status!="opening" && pendingTicket==0) Publish(frame);
             }
             string error=writer.TakeError();
@@ -190,13 +205,13 @@ public sealed class PvePlugin : BaseUnityPlugin
     {
         if(hud!=null) return;
         hud=new PveHud(Toggle,Refresh,Select,shortcut.ToString(),reportScale.Value,
-            value => reportScale.Value=value);
+            value => reportScale.Value=value, AdjustTarget, value => searchLimit.Value=value);
         updates.Bind(hud);
     }
     private void Begin(JObject frame)
     {
         Release();
-        view=new PveView();
+        view=new PveView { Limit=searchLimit.Value };
         page=ReportPage.Bind(frame);
         if(page==null)
         {
@@ -206,8 +221,8 @@ public sealed class PvePlugin : BaseUnityPlugin
         if(writer==null) writer=new SnapshotWriter(paths.Snapshot);
         session=Guid.NewGuid().ToString("N");
         deadline=Time.unscaledTime+24;
-        captureAt=Time.unscaledTime+.60f;
-        pendingTicket=Publish(frame);
+        captureAt=Time.unscaledTime+ConfirmDelay;
+        page.BeginRead(frame);
     }
     private void Toggle()
     {
@@ -224,6 +239,7 @@ public sealed class PvePlugin : BaseUnityPlugin
             shown=true;
             long published=Stopwatch.GetTimestamp();
             hud.Open(view);
+            if(view.Status=="ready" && view.ChangedTier) Refresh();
             if(!measured && hud.Prepared)
             {
                 captureTicks=captured-tick;
@@ -238,7 +254,7 @@ public sealed class PvePlugin : BaseUnityPlugin
     private void Hide()
     {
         shown=animating=false;
-        if(view!=null) view.Disarm();
+        if(view!=null) { view.Disarm(); view.DraftHp=0; }
         if(hud!=null) hud.Hide();
         hiddenUntil=Time.unscaledTime+15f;
         if(view==null || view.Status!="ready") Release();
@@ -258,12 +274,23 @@ public sealed class PvePlugin : BaseUnityPlugin
         }
         deadline=Time.unscaledTime+105;
         view.Status="running";
-        bridge.RequestRefresh(key);
+        bridge.RequestRefresh(key,limit:view.Limit);
         return true;
+    }
+    private void AdjustTarget(int direction)
+    {
+        if(!shown || bridge==null || view==null || !view.HasCurve || view.Busy || pendingTicket!=0) return;
+        int before=view.DisplayHp;
+        view.AdjustTarget(direction,Time.unscaledTime);
+        if(view.DisplayHp==before) return;
+        // The target argument only reads the cached damage traces. It never
+        // captures a board, starts the worker or requests more battles.
+        bridge.RequestRefresh(view.Key,view.DisplayHp,view.TargetRequest);
+        hud.Paint(view);
     }
     private void Refresh()
     {
-        if(!shown || view==null || view.Busy || pendingTicket!=0) return;
+        if(!shown || view==null || view.Busy || view.Adjusting || pendingTicket!=0) return;
         try
         {
             if(view.CanFold || !Available()) { Hide(); return; }
@@ -274,8 +301,8 @@ public sealed class PvePlugin : BaseUnityPlugin
                 if(!CheckPage(frame)) return;
                 pendingKey=view.Key;
                 deadline=Time.unscaledTime+24;
-                captureAt=Time.unscaledTime+.60f;
-                pendingTicket=Publish(frame);
+                captureAt=Time.unscaledTime+ConfirmDelay;
+                page.BeginRead(frame);
                 view.Status="running";
             }
             hud.Paint(view);

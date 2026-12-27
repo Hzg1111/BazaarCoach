@@ -5,17 +5,19 @@ and a further pair per level. PlayServer.PlayArrange and RunPhase.StashCells
 check final stash occupancy (10), including every item taken off the board.
 """
 import re
-from collections import Counter
+from collections import Counter, namedtuple
 from functools import lru_cache
 from itertools import chain, combinations, islice, zip_longest
 from random import Random
 
 import client_text
 import formation
+import placement_effects
 
 
 _WIDTH = {"Small": 1, "Medium": 2, "Large": 3}
 _STASH = 10
+_Links = namedtuple("_Links", "targets weapons ammo single edges reloads flanks bonus filtered split attack broad")
 
 
 def _width(card):
@@ -192,6 +194,25 @@ def _turnover(hand, stash, widths, low, capacity):
         yield _pack(order, widths, low)
 
 
+def _direct_swaps(original, stash, widths):
+    """Try each equal-size substitution without packing gaps or moving survivors."""
+    outgoing = {w: [k for k, _ in original if widths[k] == w] for w in (1, 2, 3)}
+    # Cycle both the incoming and outgoing card when the full product exceeds
+    # the shortlist. In particular, don't spend the budget on one reserve.
+    offsets = Counter()
+    pairs = []
+    for key in stash:
+        w = widths[key]
+        if outgoing[w]:
+            pairs.append((key, outgoing[w], offsets[w]))
+            offsets[w] += 1
+    for step in range(max(map(len, outgoing.values()))):
+        for key, options, offset in pairs:
+            if step < len(options):
+                off = options[(step + offset) % len(options)]
+                yield tuple((key if k == off else k, slot) for k, slot in original)
+
+
 def _replacement_seeds(state, hand, stash, widths, low, capacity):
     """Direct swaps, both ends for directional effects, and multi-card benches.
 
@@ -264,21 +285,23 @@ def _replacement_seeds(state, hand, stash, widths, low, capacity):
         yield from (layout for layout in batch if layout is not None)
 
 
-def _matches(condition, tags, attrs, output):
+def _matches(condition, tags, attrs, output, hidden=()):
     """Conservative target hints. Combat resolves all conditions independently."""
     if not condition:
         return True
     kind = condition.get("$type")
     if condition.get("IsNot"):
         return False
-    if kind == "TCardConditionalTag":
+    if kind in ("TCardConditionalTag", "TCardConditionalHiddenTag"):
+        if kind == "TCardConditionalHiddenTag":
+            tags = hidden
         required = set(condition.get("Tags") or ())
         if condition.get("Operator") == "All":
             return required <= tags
         return condition.get("Operator") == "Any" and bool(required & tags)
     if kind in ("TCardConditionalOr", "TCardConditionalAnd"):
         combine = any if kind == "TCardConditionalOr" else all
-        return combine(_matches(c, tags, attrs, output) for c in condition.get("Conditions") or ())
+        return combine(_matches(c, tags, attrs, output, hidden) for c in condition.get("Conditions") or ())
     if kind == "TCardConditionalCanCrit":
         return output
     if kind == "TCardConditionalAttribute":
@@ -288,53 +311,221 @@ def _matches(condition, tags, attrs, output):
     return False
 
 
-def _guided(state, ids, hand, widths, start, low, capacity):
-    """Seed promising links, then insert cards around them. Never assign wins here."""
+def _position_rules(entry):
+    """A self buff may depend on the card next to it, not the action target."""
+    yield "target", (entry.get("Action") or {}).get("Target") or {}
+    yield "trigger", (entry.get("Trigger") or {}).get("Subject") or {}
+    for req in entry.get("Prerequisites") or ():
+        if (req.get("$type") == "TPrerequisiteCardCount" and
+                (req.get("Comparison"), req.get("Amount")) in
+                (("Equal", 1), ("GreaterThan", 0), ("GreaterThanOrEqual", 1))):
+            yield "required", req.get("Subject") or {}
+
+
+def _links(state, ids, hand):
+    """Read active tiers, enchants and skill effects once for the candidate search."""
     selected = set((state.get("state") or {}).get("selection") or ())
     owned = {c["id"]: c for c in state["cards"] if c.get("owner") == "player"
-             and c.get("id") not in selected and (c.get("id") in widths or c.get("type") == "Skill")}
-    targets, weapons, ammo, single = {}, set(), set(), set()
+             and c.get("id") not in selected and (c.get("id") in ids or c.get("type") == "Skill")}
+    entries = [(source, entry) for source, card in sorted(owned.items())
+               for entry in formation._entries(card)
+               if entry.get("WorksIn") != "OutOfCombatOnly" and entry.get("ActiveIn") != "StashOnly"]
+    # An unconditional skill can grant a tag to whichever item is now first
+    # or last. The live tag on the former recipient must not follow that item.
+    grants = [set(), set()]
+    ends = ("LeftMostCard", "RightMostCard")
+    for source, entry in entries:
+        action = entry.get("Action") or {}
+        rule = action.get("Target") or {}
+        if (source not in ids and not entry.get("Prerequisites")
+                and action.get("$type") == "TAuraActionCardAddTagsList"
+                and rule.get("$type") == "TTargetCardXMost" and rule.get("TargetSection") == "SelfHand"
+                and not rule.get("Conditions") and rule.get("TargetMode") in ends):
+            grants[ends.index(rule["TargetMode"])].update(action.get("Tags") or ())
+
+    targets, weapons, ammo, single, attack = {}, set(), set(), set(), set()
     for key in ids:
         card = owned[key]
-        info = client_text.lookup(card)
-        tags = set(card.get("tags") if isinstance(card.get("tags"), list) else info.get("tags", ()))
-        attrs = {**info.get("attrs", {}), **info.get("enchant_attrs", {}), **(card.get("attributes") or {})}
+        data = client_text.record(card)
+        extra = (data.get("Enchantments") or {}).get(card.get("enchant")) or {}
+        native = set(data.get("Tags") or ()) | set(extra.get("Tags") or ())
+        tags = native | set(card.get("tags") or ())
+        if hand and data:
+            for side, end in enumerate((hand[0], hand[-1])):
+                if end == key:
+                    tags -= grants[side] - native
+        hidden = set(data.get("HiddenTags") or ()) | set(extra.get("HiddenTags") or ())
+        attrs, _ = client_text._tier_data(data, card.get("tier"), [])
+        attrs.update(extra.get("Attributes") or {})
+        attrs.update(card.get("attributes") or {})
         if "Weapon" in tags:
             weapons.add(key)
         if attrs.get("AmmoMax", 0) > 0:
             ammo.add(key)
-        output = key in weapons or any(attrs.get(k, 0) > 0 for k in
-                                       ("DamageAmount", "ShieldApplyAmount", "HealAmount",
-                                        "PoisonApplyAmount", "BurnApplyAmount"))
-        targets[key] = tags, attrs, output
+        if key in weapons or any(attrs.get(k, 0) > 0 for k in ("DamageAmount", "PoisonApplyAmount", "BurnApplyAmount")):
+            attack.add(key)
+        output = key in attack or any(attrs.get(k, 0) > 0 for k in ("ShieldApplyAmount", "HealAmount"))
+        targets[key] = tags, attrs, output, hidden
 
+    impact = max((attrs.get("DamageAmount", 0) for _, attrs, _, _ in targets.values()), default=0)
     edges, reloads = Counter(), {}
-    for source, card in sorted(owned.items()):
-        for entry in formation._entries(card):
-            if any(formation._only_weapon(r) for r in entry.get("Prerequisites") or ()):
-                single.add(source)
-            if source not in widths:
-                continue
-            action = entry.get("Action") or {}
-            trigger = entry.get("Trigger") or {}
-            for rule in (trigger.get("Subject") or {}, action.get("Target") or {}):
-                mode = rule.get("TargetMode")
-                if (rule.get("$type") != "TTargetCardPositional" or rule.get("Origin") != "Self"
-                        or mode not in ("LeftCard", "RightCard", "Neighbor") or rule.get("IncludeOrigin")):
+    flanks, bonus = [Counter(), Counter()], [Counter(), Counter()]
+    filtered, broad, split = [], [], Counter()
+    for source, entry in entries:
+        if any(formation._only_weapon(r) for r in entry.get("Prerequisites") or ()):
+            single.add(source)
+        action = entry.get("Action") or {}
+        for role, rule in _position_rules(entry):
+            mode = rule.get("TargetMode")
+            if rule.get("TargetSection") == "SelfNeighbors":
+                mode = "Neighbor"
+            elif rule.get("$type") == "TTargetCardXMost" and rule.get("TargetSection") == "SelfHand":
+                if mode not in ends:
                     continue
-                reload = action.get("$type") == "TActionCardReload" and rule is action.get("Target")
-                for dest in ids:
-                    if dest == source or (reload and dest not in ammo):
+            elif (rule.get("$type") != "TTargetCardPositional" or rule.get("Origin") != "Self"
+                  or mode not in ("LeftCard", "RightCard", "Neighbor", "AllLeftCards", "AllRightCards")):
+                continue
+            if source not in targets and mode not in ends:
+                continue
+            reload = role == "target" and action.get("$type") == "TActionCardReload"
+            random_haste = (rule.get("$type") == "TTargetCardRandom" and mode == "Neighbor"
+                            and action.get("$type") == "TActionCardHaste"
+                            and targets[source][1].get("HasteTargets") == 1)
+            eligible = {}
+            for dest in ids:
+                if dest == source or (reload and dest not in ammo):
+                    continue
+                tags, attrs, output, hidden = targets[dest]
+                if (role == "target" and action.get("AttributeType") in
+                        ("PercentCooldownReduction", "FlatCooldownReduction") and not attrs.get("CooldownMax")):
+                    continue
+                condition = rule.get("Conditions")
+                match = _matches(condition, tags, attrs, output, hidden)
+                # Include a proposal supporting the biggest direct hit. This
+                # is only a seed; multicast and status builds still compete.
+                heavy = impact > 0 and attrs.get("DamageAmount") == impact
+                weight = 3 if role == "required" else 1 + (dest in attack) + heavy
+                if mode in ends:
+                    if match and action.get("$type") != "TAuraActionCardAddTagsList":
+                        if condition or source in targets:
+                            eligible[dest] = weight
+                        else:
+                            flanks[ends.index(mode)][dest] += weight
+                    continue
+                if mode in ("AllLeftCards", "AllRightCards"):
+                    if match and dest in hand:
+                        flanks[int(mode == "AllLeftCards")][source] += 1
+                    continue
+                if random_haste and match and dest in hand:
+                    eligible[dest] = weight
+                for side in (0, 1):
+                    if mode == ("RightCard", "LeftCard")[side]:
                         continue
-                    if not _matches(rule.get("Conditions"), *targets[dest]):
-                        continue
-                    pairs = [(dest, source)] if mode == "LeftCard" else [(source, dest)]
-                    if mode == "Neighbor":
-                        pairs.append((dest, source))
-                    for pair in pairs:
-                        edges[pair] += 1
+                    pair = (dest, source) if side == 0 else (source, dest)
+                    if match:
+                        edges[pair] += weight
                         if reload:
                             reloads[pair] = source
+                    elif grants[side] and _matches(condition, tags | grants[side], attrs, output, hidden):
+                        bonus[side][pair] += weight
+            # Leftmost weapon means the first qualifying item, not socket 0.
+            if random_haste:
+                # One random target split between two eligible neighbors is
+                # not two independent haste effects. Credit their mean.
+                for a, b in combinations(eligible, 2):
+                    split[a, source, b] += (eligible[a] + eligible[b]) / 2
+                    split[b, source, a] += (eligible[a] + eligible[b]) / 2
+            elif len(eligible) > 1:
+                side = ends.index(mode)
+                broad.append((source, side, eligible))
+                current = {k: v for k, v in eligible.items() if k in hand}
+                if len(current) > 1 and (source in hand or source not in targets):
+                    filtered.append((side, current))
+    return _Links(targets, weapons, ammo, single, edges, reloads, flanks, bonus, filtered, split,
+                  frozenset(attack), broad)
+
+
+def output_ids(state):
+    """Weapon and direct damage/burn/poison instances, including reserve items."""
+    selected = set((state.get("state") or {}).get("selection") or ())
+    cards = [c for c in state.get("cards") or () if c.get("owner") == "player"
+             and c.get("type") == "Item" and c.get("section") in ("Hand", "Stash")
+             and c.get("id") not in selected]
+    hand = sorted((c for c in cards if c["section"] == "Hand"), key=lambda c: _slot(c) or 0)
+    return _links(state, [c["id"] for c in cards], [c["id"] for c in hand]).attack
+
+
+def formation_group(layout, outputs):
+    """Use the same member and output-core definitions during search and refinement."""
+    members = frozenset(key for key, _ in layout)
+    return members, members.intersection(outputs)
+
+
+def _linked_orders(hand, widths, start, links):
+    """Bounded path search for two-sided links and competing end effects.
+
+    The score orders proposals only. Keep different neighbors and different
+    recipients of directional skills rather than many copies of one chain.
+    """
+    edges, flanks, bonus = links.edges, links.flanks, links.bonus
+    if len(hand) < 2 or not (edges or any(flanks) or any(bonus) or links.filtered):
+        return
+    paths = [(flanks[0][k], (k,)) for k in hand]
+    for step in range(1, len(hand)):
+        last = step == len(hand)-1
+        choices = []
+        for score, path in paths:
+            for k in hand:
+                if k in path:
+                    continue
+                pair = path[-1], k
+                value = score + edges[pair]
+                if step == 1:
+                    value += bonus[0][pair]
+                elif links.split:
+                    value -= links.split[path[-2], path[-1], k]
+                if last:
+                    value += flanks[1][k] + bonus[1][pair]
+                choices.append((value, path + (k,)))
+        choices.sort(key=lambda p: -p[0])
+        paths = choices[:64]
+    ranked = []
+    for score, order in paths:
+        effects = set()
+        for a, b in zip(order, order[1:]):
+            if edges[a,b]:
+                effects.add((a, b) if edges[a,b] != edges[b,a] else frozenset((a,b)))
+        for side, pair in enumerate((order[:2], order[-2:])):
+            if bonus[side][pair]:
+                effects.add(pair)
+            if flanks[side][pair[side]]:
+                effects.add((side, pair[side]))
+        for i, (side, eligible) in enumerate(links.filtered):
+            candidates = reversed(order) if side else order
+            key = next(k for k in candidates if k in eligible)
+            score += eligible[key]
+            effects.add((i + 2, key))
+        ranked.append((score, order, frozenset(effects)))
+    previous, covered, reserve = set(), set(), []
+    for score, order, effects in sorted(ranked, key=lambda r: -r[0]):
+        if score <= 0:
+            break
+        if effects in previous:
+            continue
+        previous.add(effects)
+        if effects - covered:
+            covered.update(effects)
+            yield _pack(order, widths, start)
+        else:
+            reserve.append(order)
+    for order in reserve:
+        yield _pack(order, widths, start)
+
+
+def _guided(links, ids, hand, widths, start, low, capacity):
+    """Seed promising links, then insert cards around them. Never assign wins here."""
+    targets, weapons, ammo = links.targets, links.weapons, links.ammo
+    single, edges, reloads = links.single, links.edges, links.reloads
 
     # Protect a sole weapon even when another weapon currently occupies a hand
     # slot. Try forced reload pairs and directional bonuses in separate layouts.
@@ -415,86 +606,213 @@ def _exchange(hand, stash, widths, start, low, capacity, incoming_count, rng):
         yield from (layout for layout in batch if layout is not None)
 
 
-def _bench_one(hand, stash, widths, start, low, capacity, tried):
-    """Remove one incumbent at a time without breaking unrelated links."""
-    free = capacity - sum(widths[k] for k in hand)
-    storage = _STASH - sum(widths[k] for k in stash)
-    groups = [(group, sum(widths[k] for k in group))
-              for n in (1, 2, 3) for group in combinations(stash, n)]
-    used = Counter()
-    for i, key in enumerate(hand):
-        rest = hand[:i] + hand[i+1:]
-        if rest and widths[key] <= storage:
-            yield _pack(rest, widths, start)
-        # The quick search already emphasizes equal-width direct swaps. Try
-        # several smaller items in a large slot, or trade across widths when
-        # there is room. Both the board and the final stash must fit.
-        survivors = frozenset(rest)
-        eligible = [(abs(size - widths[key]), sum(used[k] for k in group), group, size)
-                    for group, size in groups
-                    if widths[key] - storage <= size <= widths[key] + free
-                    and not (size == widths[key] and len(group) == 1)
-                    and survivors.union(group) not in tried]
-        if eligible:
-            _, _, group, size = min(eligible)
-            used.update(group)
-            left = min(start, low + free + widths[key] - size)
-            yield _pack(hand[:i] + list(group) + hand[i+1:], widths, left)
+def _subsets(items, widths):
+    """At most 2**10 subsets per side, never the full hand/stash product."""
+    groups = [[] for _ in range(_STASH + 1)]
+    for n in range(len(items) + 1):
+        for group in combinations(items, n):
+            groups[sum(widths[k] for k in group)].append(group)
+    return groups
 
 
-def _deepen(seen, remaining, hand, stash, widths, start, low, capacity, available, limit):
-    """Extend the quick shortlist without letting either type of search crowd out the other."""
+def _rosters(keep, incoming, fill, known, links, rng):
+    """Take one representative per roster, rotating across output cores first."""
+    bands = [(keep[fill - w], incoming[w]) for w in range(1, fill + 1)
+             if keep[fill - w] and incoming[w]]
+    total = sum(len(left) * len(right) for left, right in bands)
+    # A full 10+10 inventory can make 184,756 full rosters. Sample ranks
+    # directly with a fixed budget so each depth sees exactly the same stream.
+    ranks = rng.sample(range(total), min(total, 1024))
+    usage = Counter(members & links.attack for members in known)
+    by_core = {}
+    for rank in ranks:
+        for left, right in bands:
+            count = len(left) * len(right)
+            if rank < count:
+                i, j = divmod(rank, len(right))
+                order = left[i] + right[j]
+                members = frozenset(order)
+                core = members & links.attack
+                if members not in known and (core or not links.attack):
+                    by_core.setdefault(core, []).append((len(right[j]), order))
+                break
+            rank -= count
+    # Preserve diversity even within a core: start with a small trade, then
+    # let other output combinations have their turn before another support swap.
+    queue = []
+    for core, options in by_core.items():
+        options.sort(key=lambda pair: pair[0])
+        for i, (changes, order) in enumerate(options):
+            queue.append((usage[core] + i, changes, order))
+    queue.sort(key=lambda row: row[:2])
+    for _, _, order in queue:
+        yield order
+
+
+def _connect(order, links, original, uses, alternate=False):
+    """Join directed pairs into disjoint chains, reserving first/last skill targets.
+
+    No permutation tree. Each card can have one predecessor and one successor.
+    Subsequent rosters rotate eligible endpoints and equally good neighbors.
+    """
+    members = set(order)
+    ends = [Counter(), Counter()]
+    for side in (0, 1):
+        for k in order:
+            if links.flanks[side][k]:
+                ends[side][k] += links.flanks[side][k]
+        for pair, weight in links.bonus[side].items():
+            if pair[0] in members and pair[1] in members:
+                ends[side][pair[side]] += weight
+    for source, side, eligible in links.broad:
+        if source not in links.targets or source in members:
+            for k in order:
+                if k in eligible:
+                    ends[side][k] += eligible[k]
+    pins = []
+    for side, options in enumerate(ends):
+        chosen = max((k for k in options if k not in pins),
+                     key=lambda k: (-uses[side, k], k not in original, options[k]), default=None)
+        pins.append(chosen)
+
+    chains = {k: (k,) for k in order}
+    possible = dict.fromkeys(chain(links.edges, *links.bonus)) if any(links.bonus) else links.edges
+    pairs = [(a, b) for a, b in possible if a in members and b in members
+             and a != pins[1] and b != pins[0]]
+
+    def score(pair):
+        a, b = pair
+        value = links.edges[pair]
+        if a == pins[0]:
+            value += links.bonus[0][pair]
+        if b == pins[1]:
+            value += links.bonus[1][pair]
+        return (-uses[pair], value) if alternate else (value, -uses[pair])
+
+    for a, b in sorted(pairs, key=score, reverse=True):
+        left, right = chains[a], chains[b]
+        if left is right or left[-1] != a or right[0] != b:
+            continue
+        if not links.edges[a,b] and not (a == pins[0] or b == pins[1]):
+            continue
+        if left[0] == pins[0] and right[-1] == pins[1] and len(left) + len(right) < len(order):
+            continue
+        joined = left + right
+        for k in joined:
+            chains[k] = joined
+    groups = [chains[k] for k in order if chains[k][0] == k]
+    groups.sort(key=lambda group: (group[0] != pins[0], group[-1] == pins[1]))
+    return tuple(chain.from_iterable(groups))
+
+
+def _link_signature(layout, widths, links):
+    """For extra trials of a roster require a change in useful recipients."""
+    order = tuple(k for k, _ in layout)
+    effects = set()
+    for i, ((a, pos), (b, other)) in enumerate(zip(layout, layout[1:])):
+        if pos + widths[a] != other:
+            continue
+        if links.edges[a,b]:
+            effects.add((a, b) if links.edges[a,b] != links.edges[b,a] else frozenset((a, b)))
+        if (i == 0 and links.bonus[0][a,b]) or (i == len(order)-2 and links.bonus[1][a,b]):
+            effects.add((a, b))
+    for side, k in enumerate((order[0], order[-1])):
+        if links.flanks[side][k]:
+            effects.add((side, k))
+    for i, (source, side, eligible) in enumerate(links.broad):
+        if source not in links.targets or source in order:
+            scan = reversed(order) if side else order
+            effects.add((i + 2, next((k for k in scan if k in eligible), None)))
+    return frozenset(effects)
+
+
+def _deepen(seen, add, linked, links, hand, stash, widths, start, low, capacity, available, limit):
+    """Extend the fixed quick prefix with new rosters and distinct trigger targets."""
     rng = Random(572)
     original = frozenset(hand)
-    tried = [frozenset(k for k, _ in layout) for layout in seen]
-    same = tried.count(original)
-    target = limit // 4
-    filled = sum(widths[k] for k in hand)
+    known, uses, signatures = Counter(), Counter(), set()
+    positional = links.edges or links.broad or any(links.flanks) or any(links.bonus)
 
-    def rearrangements():
-        # Translate existing gaps too, so adjacent effects can be left disabled.
-        baseline = next(iter(seen))
-        last, end = baseline[-1]
-        span = end + widths[last] - start
-        if span > filled:
-            for left in range(low, low + capacity - span + 1):
-                yield tuple((k, pos + left - start) for k, pos in baseline)
-        yield _pack(reversed(hand), widths, start)
-        for i in range(1, len(hand)):
-            yield _pack(hand[i:] + hand[:i], widths, start)
-        yield from _draw(hand, widths, low, capacity, [filled], target, rng)
-
-    if hand:
-        # A lone item or intact chain may benefit from a different socket.
-        for left in range(low, low + capacity - filled + 1):
-            layout = _pack(hand, widths, left)
-            if layout not in seen:
-                seen[layout] = None
-                same += 1
-        for layout in rearrangements():
-            if same >= target:
-                break
-            if layout not in seen:
-                seen[layout] = None
-                same += 1
-
-    benches = _bench_one(hand, stash, widths, start, low, capacity, set(tried))
-    fallback = _draw(hand + stash, widths, low, capacity, available, limit, rng)
-    spare = {}
-    for layout in chain(benches, remaining, fallback):
-        if not layout or layout in seen:
-            continue
-        if stash and len(layout) == len(hand) and all(k in original for k, _ in layout):
-            spare[layout] = None
-            continue
-        seen[layout] = None
-        if len(seen) == limit:
+    def offer(layout, baseline=False):
+        order = tuple(k for k, _ in layout)
+        members = frozenset(order)
+        if positional:
+            signature = members, _link_signature(layout, widths, links)
+            if not baseline and signature in signatures:
+                return
+            signatures.add(signature)
+        if not baseline and not add(layout):
             return
-    # A small warehouse may not offer enough distinct swaps to use the budget.
-    seen.update(dict.fromkeys(islice(spare, limit - len(seen))))
+        known[members] += 1
+        uses[0, order[0]] += 1
+        uses[1, order[-1]] += 1
+        uses.update(zip(order, order[1:]))
+
+    for layout in seen:
+        if layout:
+            offer(layout, baseline=True)
+
+    def reshuffles():
+        if not hand:
+            return
+        filled = sum(widths[k] for k in hand)
+        for left in range(low, low + capacity - filled + 1):
+            yield _pack(hand, widths, left)
+        yield from linked
+        yield from _nearby(hand, widths, start)
+        yield _pack(reversed(hand), widths, start)
+        yield from _draw(hand, widths, low, capacity, [filled], 128, Random(361))
+
+    moves = reshuffles()
+
+    def rearrange(target):
+        while known[original] < target and len(seen) < limit:
+            layout = next(moves, None)
+            if layout is None:
+                return
+            offer(layout)
+
+    def propose(order, alternate=False):
+        used = sum(widths[k] for k in order)
+        order = _connect(order, links, original, uses, alternate)
+        offer(_pack(order, widths, min(start, low + capacity - used)))
+
+    rearrange(10)
+    if not stash or len(seen) >= limit:
+        rearrange(24)
+        return
+    keep, incoming = _subsets(hand, widths), _subsets(stash, widths)
+    full = available[-1]
+    # Allow one free socket only after full rosters are exhausted. Every
+    # proposal adds a reserve. Do not fill a larger budget by benching cards.
+    for fill in (full, full - 1):
+        if fill not in available:
+            continue
+        orders = _rosters(keep, incoming, fill, known, links, rng)
+        if fill != full:
+            orders = islice(orders, min(64, 8 + len(known) // 4))
+        for order in orders:
+            rearrange(min(24, 8 + len(seen) // 12))
+            if len(seen) >= limit:
+                return
+            propose(order)
+            if len(seen) >= limit:
+                return
+
+    # Revisit a full roster only for a distinct link or first/last recipient.
+    # Limit repeat visits even when random rolls make two trials look different.
+    if positional:
+        for layout in tuple(seen):
+            members, _ = formation_group(layout, links.attack)
+            if members == original or known[members] > 1 or sum(widths[k] for k in members) != full:
+                continue
+            propose(tuple(k for k, _ in layout), alternate=True)
+            if len(seen) >= limit:
+                return
+    rearrange(24)
 
 
-def generate(state, limit=64):
+def generate(state, limit=64, *, enemies=()):
     """Return board placements as [instance_id, absolute_left_socket] pairs.
 
     The baseline comes first, including an empty original board. Alternatives
@@ -545,29 +863,47 @@ def generate(state, limit=64):
     result["total"] = total
     seen = {tuple(original): None}
     if limit > 1 and total > 1:
-        # Sampling a different number of ranks changes the random sequence.
-        # Keep the exact quick prefix, then use a separate deep-search budget.
-        deep = total > limit >= 64
-        sample = 24 if deep else limit
+        key_for = placement_effects.make_key(state, widths, enemies)
+        effects = {key_for(tuple(original))}
+
+        def add(layout):
+            if not layout or len(seen) >= limit or layout in seen:
+                return False
+            key = key_for(layout)
+            if key in effects:
+                return False
+            effects.add(key)
+            seen[layout] = None
+            return True
+
+        # Keep one deterministic stream across depths, even when a larger
+        # tier can exhaust all legal layouts.
+        sample = min(24, limit)
         rng = Random(838)
         all_layouts = _draw(ids, widths, low, capacity, available, sample, rng)
-        streams = [all_layouts]
-        if total > limit:
+        stash.sort()
+        direct = _direct_swaps(original, stash, widths)
+        remaining = chain(direct, all_layouts)
+        if total > sample:
             # Keep early positions for a sole-weapon seed, a reload seed and
             # a pure rearrangement. Cover each replaceable card before the
             # remaining random and guided candidates compete for the budget.
-            guided = _guided(state, ids, hand, widths, start, low, capacity)
+            links = _links(state, ids, hand)
+            result["outputs"] = sorted(links.attack)
+            guided = _guided(links, ids, hand, widths, start, low, capacity)
+            linked = _linked_orders(hand, widths, start, links)
             nearby = _nearby(hand, widths, start)
-            stash.sort()
             replacements = _replacement_seeds(state, hand, stash, widths, low, capacity)
-            early = chain(islice(guided, 2), islice(nearby, 1),
-                          _turnover(hand, stash, widths, low, capacity),
-                          islice(replacements, 10))
-            for layout in early:
-                seen[layout] = None
-                if len(seen) == limit:
-                    break
+            turnover = _turnover(hand, stash, widths, low, capacity)
+            moves = islice((x for x in linked if x not in seen), 4)
+            # Reserve room for synergies and cross-size exchanges. Keep the
+            # exact one-for-one trials ahead of repacked arrangements.
+            # Leave room for an actual move even on very small searches.
+            seeds = islice(guided, min(2, max(0, sample - 4)))
+            early = chain(islice(direct, max(1, sample - 10)), seeds, moves,
+                          islice(nearby, 1), islice(turnover, 2), direct)
             streams = [
+                turnover, linked,
                 guided, guided,
                 nearby, replacements, replacements,
                 _exchange(hand, stash, widths, start, low, capacity, 1, rng),
@@ -576,16 +912,16 @@ def generate(state, limit=64):
                 _draw(hand, widths, low, capacity, [len(occupied)], sample, rng),
                 all_layouts,
             ]
-            if len(seen) == limit:
-                streams = []
-        remaining = chain.from_iterable(zip_longest(*streams))
+            remaining = chain(early, chain.from_iterable(zip_longest(*streams)))
         for layout in remaining:
-            if layout is not None:
-                seen[layout] = None
+            add(layout)
             if len(seen) >= sample:
                 break
-        if deep:
-            _deepen(seen, remaining, hand, stash, widths, start, low, capacity, available, limit)
+        if total > sample and limit > sample:
+            _deepen(seen, add, linked, links, hand, stash, widths, start, low, capacity, available, limit)
+            if total <= limit:
+                for layout in _draw(ids, widths, low, capacity, available, limit, rng):
+                    add(layout)
     result["layouts"] = [[list(pair) for pair in layout] for layout in seen]
-    result["exhaustive"] = len(seen) == total and not warnings
+    result["exhaustive"] = total <= limit and not warnings
     return result

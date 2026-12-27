@@ -37,14 +37,18 @@ internal sealed class PveTransport
         return Interlocked.Exchange(ref latest, null);
     }
 
-    internal void RequestRefresh(string key)
+    internal void RequestRefresh(string key, int targetHp = 0, int targetRequest = 0, int limit = 0)
     {
         lock (gate)
         {
             if (stopping || active == null || closed) return;
             if (string.IsNullOrEmpty(key) || key.Length > 256) return;
             foreach (char c in key) if (char.IsWhiteSpace(c) || char.IsControl(c)) return;
-            refresh = key;
+            if(limit!=0 && (targetHp!=0 || Array.IndexOf(PveView.Limits,limit)<0)) return;
+            refresh = targetHp > 0 ? key+" "+targetHp.ToString(System.Globalization.CultureInfo.InvariantCulture) : key;
+            if(limit>0) refresh += " limit="+limit.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if(targetHp > 0 && targetRequest > 0)
+                refresh += " "+targetRequest.ToString(System.Globalization.CultureInfo.InvariantCulture);
             Monitor.Pulse(gate);
         }
     }

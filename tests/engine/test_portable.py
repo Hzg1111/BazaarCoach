@@ -41,6 +41,16 @@ def formation_report(wins=3):
     return dict(mode="stress", samples=4, tested=2, comparison=comparison, damage=dict(hp=550))
 
 
+def simulated_formation(state, *, limit, samples, target_hp, **kwargs):
+    result = formation_report()
+    result.update(limit=limit, tested=5, rosters=2, samples=samples, damage=dict(hp=target_hp))
+    comparison = result["comparison"]
+    comparison.update(samples=samples, n=samples, comparisons=1)
+    comparison["base"]["timelines"] = [[15000, target_hp, 20000, target_hp + 100]] * samples
+    comparison["groups"][0]["fast"]["timelines"] = [[12000, target_hp, 19000, target_hp + 100]] * samples
+    return result
+
+
 class BridgeTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -85,16 +95,180 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(packet["mode"], "formation")
             self.client.poll("refresh wrong-event")
             run.assert_not_called()
-            for count in (16, 64):
+            for count, limit in ((16, 24), (64, 64)):
                 self.client.poll("refresh " + packet["key"])
                 self.client.task[1].result(timeout=2)
                 result = self.client.poll()
                 self.assertEqual(result["status"], "ready")
                 self.assertEqual(run.call_args.kwargs["samples"], count)
+                self.assertEqual((run.call_args.kwargs["limit"], result["limit"]), (limit, limit))
                 self.assertTrue(result["rows"][2]["recommended"])
                 self.assertIn("上 b", result["rows"][2]["moves"])
             self.assertEqual(run.call_count, 2)
             self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_explicit_search_cap_is_independent_of_samples_and_legal_boards(self):
+        request = "refresh " + self.client.poll()["key"]
+        with patch.object(simulation, "simulate", side_effect=simulated_formation) as run:
+            for arg in ("limit=", "limit=024", "limit=32", "limit=128.0", "limit=1024", "limit=24 ",
+                        "limit=64 5", "limit=128 limit=256", "limit=５１２", "  limit=64", "LIMIT=24"):
+                self.client.poll(request + " " + arg)
+            self.client.poll("refresh wrong-event limit=256")
+            run.assert_not_called()
+            previous = None
+            for limit in (24, 64, 128, 256, 512):
+                command = f"{request} limit={limit}"
+                for n in (16, 64):
+                    running = self.client.poll(command)
+                    self.assertEqual(running["status"], "running")
+                    if previous:
+                        self.assertEqual(running["rows"], previous["rows"])
+                        self.assertEqual(running["limit"], previous["limit"])
+                    self.client.task[1].result(timeout=2)
+                    previous = self.client.poll()
+                    self.assertEqual((previous["limit"], previous["tested"], previous["rosters"],
+                                      previous["samples"]), (limit, 5, 2, n))
+                    args = run.call_args.kwargs
+                    self.assertEqual((args["limit"], args["samples"]), (limit, n))
+                self.assertEqual(self.client.poll(command), previous)
+                self.assertIsNone(self.client.task)
+            self.assertEqual(run.call_count, 10)
+
+    def test_cap_and_cached_hp_survive_failure_and_sale_until_next_event(self):
+        request = "refresh " + self.client.poll()["key"]
+        with patch.object(simulation, "simulate", side_effect=simulated_formation) as run:
+            command = request + " limit=256"
+            self.client.poll(command)
+            self.client.task[1].result(timeout=2)
+            ready = self.client.poll()
+            for hp in (128, 256):
+                projected = self.client.poll(f"{request} {hp} 77")
+                self.assertEqual((projected["targetHp"], projected["targetRequest"]), (hp, 77))
+                self.assertEqual((projected["limit"], projected["rosters"]), (256, 2))
+                self.assertEqual(projected["rows"][0]["curve"], ready["rows"][0]["curve"])
+                self.assertIsNone(self.client.task)
+                self.client.poll(command)
+                self.client.task[1].result(timeout=2)
+                ready = self.client.poll()
+                self.assertEqual((ready["basisHp"], ready["limit"], ready["samples"]), (hp, 256, 64))
+            run.side_effect = ValueError("测试失败")
+            self.client.poll(request + " limit=512")
+            self.assertIsInstance(self.client.task[1].exception(timeout=2), ValueError)
+            retained = self.client.poll()
+            self.assertEqual((retained["status"], retained["limit"], retained["rows"]),
+                             ("ready", 256, ready["rows"]))
+            self.assertFalse(retained["stale"])
+            del self.state["cards"][1]
+            self.publish()
+            self.assertTrue(self.client.poll(request + " 600")["stale"])
+            self.assertEqual(run.call_count, 4)
+            self.client.poll(command)
+            self.assertIsInstance(self.client.task[1].exception(timeout=2), ValueError)
+            self.assertTrue(self.client.poll()["stale"])
+            run.side_effect = simulated_formation
+            self.client.poll(command)
+            self.client.task[1].result(timeout=2)
+            refreshed = self.client.poll()
+            self.assertEqual((refreshed["limit"], refreshed["basisHp"], refreshed["samples"]), (256, 600, 16))
+            self.assertFalse(refreshed["stale"])
+            self.client.poll(request + " limit=512")
+            self.client.task[1].result(timeout=2)
+            self.state["cards"][0]["socket"] = ""
+            self.publish()
+            moving = self.client.poll(request + " limit=24")
+            self.assertEqual((moving["status"], moving["limit"], moving["stale"]), ("running", 256, True))
+            self.state["cards"][0]["socket"] = "Socket_4"
+            self.state["run"]["hour"] += 1
+            self.publish()
+            new = self.client.poll(command)
+            self.assertEqual((new["status"], new["limit"], new["rosters"]), ("info", 0, 0))
+            self.assertIsNone(self.client.cached)
+            self.assertIsNone(self.client.task)
+
+    def test_pve_uses_selected_cap_without_hp_projection(self):
+        self.state["cards"][-1]["type"] = "CombatEncounter"
+        self.publish()
+        with patch.object(bridge, "_record", side_effect=[
+            {"CombatantType": {"$type": "TCombatantMonster", "Level": 1, "MonsterTemplateId": "m"}},
+            {"Player": {"Attributes": {"HealthMax": 200}}}
+        ]):
+            info = self.client.poll()
+        self.assertEqual(info["mode"], "pve")
+        request = "refresh " + info["key"]
+        with patch.object(simulation, "simulate") as run:
+            for limit, samples in ((128, 16), (128, 64), (512, 16)):
+                run.return_value = dict(mode="pve", samples=samples, tested=6, rosters=2, reports=[])
+                self.client.poll(f"{request} limit={limit}")
+                self.client.task[1].result(timeout=2)
+                ready = self.client.poll()
+                self.assertEqual((ready["status"], ready["limit"], ready["rosters"]), ("ready", limit, 2))
+                args = run.call_args.kwargs
+                self.assertEqual((args["limit"], args["samples"], args["target_hp"]), (limit, samples, None))
+            self.client.poll(request + " 128")
+            self.assertIsNone(self.client.task)
+            self.assertEqual(run.call_count, 3)
+
+    def test_threshold_reuses_samples_until_explicit_refine(self):
+        self.state["run"]["day"] = 8
+        self.publish()
+        info = self.client.poll()
+        request = "refresh " + info["key"]
+        self.assertEqual((info["targetHp"], info["autoHp"]), (2760, 2760))
+        with patch.object(simulation, "simulate") as run:
+            for invalid in (" 0", " -10", " 100001", " 300.0", " 2300 extra"):
+                self.client.poll(request + invalid)
+            run.assert_not_called()
+            for call, hp, n in ((1,2760,16), (2,3250,64), (3,5000,64)):
+                result = formation_report()
+                result["damage"]["hp"] = hp
+                result["samples"] = result["comparison"]["samples"] = n
+                comparison = result["comparison"]
+                comparison["comparisons"] = 1
+                comparison["base"]["timelines"] = [[4000,2700,8750,3300]] * n
+                comparison["groups"][0]["fast"]["timelines"] = [[3050,3000,6050,4200]] * n
+                run.return_value = result
+                running = self.client.poll(request)
+                self.assertEqual((running["status"],running["targetHp"]), ("running",hp))
+                self.client.task[1].result(timeout=2)
+                ready = self.client.poll()
+                self.assertEqual((ready["status"],ready["samples"],ready["autoHp"]), ("ready",n,2760))
+                self.assertTrue(all(row["hp"] == hp for row in ready["rows"]))
+                self.assertEqual(run.call_args.kwargs["target_hp"], hp)
+                self.assertEqual(run.call_args.kwargs["samples"], n)
+                curve = ready["rows"][0]["curve"]
+                self.assertEqual((len(curve),curve[16],curve[-1]),(121,2700,3300))
+                self.assertNotIn("timelines", json.dumps(ready))
+                for threshold in (3000,5000,hp,3250 if call == 1 else 5000):
+                    cached = self.client.poll(request + " " + str(threshold))
+                    self.assertIsNone(self.client.task)
+                    self.assertEqual(run.call_count,call)
+                    self.assertEqual((cached["targetHp"],cached["basisHp"],cached["samples"]),(threshold,hp,n))
+                    self.assertEqual(cached["rows"][0]["curve"],curve)
+                    if threshold == hp:
+                        self.assertEqual(cached["rows"], ready["rows"])
+                    elif threshold == 3000:
+                        self.assertEqual(cached["rows"][0]["seconds"],8.75)
+                        self.assertEqual(cached["rows"][2]["seconds"],3.05)
+                    elif threshold == 5000:
+                        self.assertEqual(cached["rows"][0]["kills"],0)
+            self.state["cards"][0]["socket"] = "Socket_4"
+            self.publish()
+            self.assertTrue(self.client.poll(request+" 2800")["stale"])
+            self.state["run"]["day"] = 9
+            self.publish()
+            self.assertEqual(self.client.poll()["targetHp"], 3540)
+            self.client.poll(request + " 3000")
+            self.assertEqual(run.call_count, 3)
+            self.assertIsNone(self.client.cached)
+
+    def test_pve_cannot_override_enemy_health(self):
+        with self.assertRaises(ValueError):
+            simulation.simulate({}, target_hp=3000)
+        info = self.client.poll()
+        self.client.info = dict(info, mode="pve", targetHp=0)
+        with patch.object(simulation, "simulate") as run:
+            self.client.poll("refresh " + info["key"] + " 5000")
+            run.assert_not_called()
 
     def test_movement_and_sale_retain_report_without_new_job(self):
         with patch.object(simulation, "simulate", return_value=formation_report()) as run:
@@ -129,6 +303,24 @@ class BridgeTests(unittest.TestCase):
         report = bridge._summary(info, formation_report(wins=2))
         self.assertTrue(report["rows"][0]["recommended"])
         self.assertFalse(report["rows"][2]["recommended"])
+
+    def test_profile_winner_survives_hud_ranking_and_empty_moves(self):
+        info = self.client.poll()
+        result = formation_report(wins=3)
+        data = result["comparison"]
+        data["review_counts"] = {"仅换位": 0, "仓库换阵": 2}
+        data["base"]["profile_ms"] = 18000
+        group = data["groups"][0]
+        group["fast"].update(seconds=15.05, profile_ms=17000)
+        group["best"] = dict(group["fast"], seconds=14, profile_ms=17500, board="other")
+        rows = bridge._summary(info, result)["rows"]
+        self.assertEqual(rows[1]["metric"], "无需换位")
+        self.assertTrue(rows[2]["recommended"])
+        self.assertEqual(rows[2]["board"], "3·b")
+        self.assertEqual(rows[2]["gain"], "五档平均快 1.00 秒")
+        for row in (group["fast"], group["best"]):
+            row["wins"] = 2
+        self.assertTrue(bridge._summary(info, result)["rows"][0]["recommended"])
 
     def test_unstable_swap_can_be_inspected_without_recommending_it(self):
         info = self.client.poll()

@@ -108,7 +108,8 @@ def check(game, app, worker=None):
         expect("Heavy:Gavel", "Proboscis", empty=324, medium=324, single=348, full=396)
         # Both casts of a multicast weapon carry its enchantment.
         expect("Heavy:Cutlass", "Proboscis", empty=140, immune=140, full=14 * (10 + 8))
-        expect("Icy:Cutlass", "Lightning Rod", empty=140, immune=140, full=14 * (10 + 25))
+        # PerformedFreeze fires even when the target resists the whole duration.
+        expect("Icy:Cutlass", "Lightning Rod", empty=140, immune=14 * (10 + 25), full=14 * (10 + 25))
         # Each slow also causes a freeze via Icy Proboscis. Rod sees both.
         expect("Grappling Hook", "Icy:Proboscis", "Lightning Rod",
                empty=80, single=80 + 4 * (8 + 50), full=80 + 8 * (8 + 50))
@@ -116,7 +117,7 @@ def check(game, app, worker=None):
         # A passive small item can be destroyed but not randomly frozen.
         expect("Harpoon", "Salvage Yard", field="defense",
                single=75, passive=75, medium=0, immune=0, full=150)
-        expect("Snow Wisp", "Lightning Rod", passive=0, immune=0, partial=175, single=175)
+        expect("Snow Wisp", "Lightning Rod", passive=0, immune=175, partial=175, single=175)
         # The single target takes one freeze at 4s before Harpoon removes it at 6s.
         expect("Harpoon", "Snow Wisp", "Lightning Rod", single=25, medium=175, full=175)
 
@@ -126,7 +127,7 @@ def check(game, app, worker=None):
             expect("Caltrops", day=day, empty=0, passive=0, single=7, full=uses)
         expect("Tripwire", "Proboscis", empty=0, passive=0, immune=0,
                single=6 * 8, partial=7 * 8, full=26 * 8)
-        expect("Iceberg", "Lightning Rod", empty=0, passive=0, immune=0,
+        expect("Iceberg", "Lightning Rod", empty=0, passive=0, immune=7 * 25,
                single=6 * 25, full=24 * 25)
         print("Training targets, slow/freeze events, immunity, destruction and passive weapons passed")
     finally:

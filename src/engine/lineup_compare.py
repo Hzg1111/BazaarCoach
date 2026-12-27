@@ -1,6 +1,8 @@
 """Compare owned rosters with identical targets and paired seeds."""
 from math import comb
 
+import damage_timeline
+
 
 def valid(row):
     return not (row["errors"] or row["unsupported"] or "X" in row["outcomes"])
@@ -8,14 +10,25 @@ def valid(row):
 
 def speed_key(row):
     kills = row["outcomes"].count("W")
-    return (-kills, row["killMs"] if kills else -row["offense"])
+    return (-kills, row.get("profile_ms", row["killMs"]) if kills else -row["offense"])
+
+
+def _profiles(rows, hp, samples):
+    """Never compare a multi-threshold time against a single kill time."""
+    eligible = [r for r in rows if valid(r) and not r["storm"]]
+    costs = [damage_timeline.profile(r.get("timelines"), samples, hp) for r in eligible]
+    if any(c is None for c in costs):
+        return
+    for row, times in zip(eligible, costs):
+        row["profile"] = times
+        row["profile_ms"] = sum(times) / samples
 
 
 def reliable_gain(base, alt, comparisons):
     """Require a practical improvement and a one-sided paired sign test.
 
-    Ignore overkill once a target dies. For equal kill counts only compare
-    durations for seeds on which both boards killed. Missing data abstains.
+    Single targets use only paired kills. For a day estimate, each pair
+    contributes one mean crossing time, including any timed-out levels.
     """
     if not valid(base) or not valid(alt) or base["storm"] or alt["storm"]:
         return False
@@ -30,12 +43,16 @@ def reliable_gain(base, alt, comparisons):
     elif n:
         if base.get("killMs") is None or alt.get("killMs") is None:
             return False
-        if base["killMs"] - alt["killMs"] < max(200, .02 * base["killMs"]):
+        if alt["killMs"] - base["killMs"] > max(200, .02 * base["killMs"]):
             return False
-        times = [r.get("times") or [] for r in (base, alt)]
+        multi = "profile_ms" in base and "profile_ms" in alt
+        key = "profile_ms" if multi else "killMs"
+        if base[key] - alt[key] < max(200, .02 * base[key]):
+            return False
+        times = [r.get("profile" if multi else "times") or [] for r in (base, alt)]
         if any(len(t) != len(a) for t in times):
             return False
-        deltas = [x-y for x, y, p, q in zip(*times, a, b) if p == q == "W"]
+        deltas = [x-y for x, y, p, q in zip(*times, a, b) if multi or p == q == "W"]
     else:
         if alt["offense"] - base["offense"] < max(1, .02 * base["offense"]):
             return False
@@ -87,8 +104,69 @@ def _formation_groups(boards):
     return [dict(name="仅换位", indices=moves), dict(name="仓库换阵", indices=swaps)]
 
 
-def compare(run, names, enemies, samples, probe, seed, preview, results,
-            weapon_counts, review_boards, source_names):
+def extra_slots(count):
+    """Wider searches can validate a few more builds on fresh seeds."""
+    return sum(count > n for n in (64, 128, 256))
+
+
+def diverse(ranked, families, budget, *, priority=()):
+    """Use each changed roster once. Rotate damage sources before supports.
+
+    Keep the strongest probe and any protected choices. If only the support
+    package differs, use remaining slots in combat rank order. Pure moves
+    have a separate budget because they share the original roster by design.
+    """
+    if not ranked or budget <= 0:
+        return []
+    if families is None:
+        return list(dict.fromkeys([ranked[0], *priority, *ranked]))[:budget]
+    kept, rosters, cores = [], set(), set()
+
+    def add(i):
+        roster, core = families[i]
+        if roster not in rosters and len(kept) < budget:
+            kept.append(i)
+            rosters.add(roster)
+            cores.add(core)
+
+    add(ranked[0])
+    for i in priority:
+        add(i)
+    for i in ranked:
+        if len(kept) >= budget:
+            return kept
+        if families[i][1] not in cores:
+            add(i)
+    for i in ranked:
+        if len(kept) >= budget:
+            break
+        add(i)
+    return kept
+
+
+def _direct(original, board):
+    current = dict(board)
+    return (len(current) == len(original) and len(original.keys() - current.keys()) == 1
+            and sorted(current.values()) == sorted(original.values())
+            and all(current[k] == original[k] for k in current.keys() & original.keys()))
+
+
+def _same_fight(base, other, refs, others):
+    """Last check for a positional effect that never actually fired.
+
+    Only hide a move if all full traces match exactly and the reference
+    opponents agree as well. Equal averages alone are not evidence.
+    """
+    if not base.get("timelines") or any(t is None for t in base["timelines"]):
+        return False
+    def equal(a, b):
+        return a.keys() == b.keys() and all(a[k] == b[k] for k in a if k != "layout")
+    return (equal(base, other) and len(refs) == len(others)
+            and all(equal(a, b) for a, b in zip(refs, others)))
+
+
+def compare(run, names, enemies, samples, probe, seed, preview,
+            weapon_counts, review_boards, source_names, *, timeline=False, profile_hp=None, families=None):
     """Shortlist for both damage and survival, using only owned equipment."""
     count = len(names)
     target = len(enemies)
@@ -98,36 +176,60 @@ def compare(run, names, enemies, samples, probe, seed, preview, results,
     original = dict(review_boards[0])
 
     # Run offense probes for *all* candidates, not just winners against monsters.
-    trials = run(dict(pairs=[[i,target] for i in range(count)], samples=probe,
-                      seed=seed, benchmark=True))
+    batch = dict(pairs=[[i,target] for i in range(count)], samples=probe,
+                 seed=seed, benchmark=True)
+    if profile_hp:
+        batch.update(timeline=True, previewHp=2 * profile_hp, samples=min(6, probe))
+    trials = run(batch)
+    if profile_hp:
+        _profiles(trials, profile_hp, batch["samples"])
     checks = {i:[] for i in range(count)}
     for row in preview:
         checks[row["layout"]].append(row)
 
-    def shortlist(ids, burst_count):
-        fast = sorted((i for i in ids if valid(trials[i]) and not trials[i]["storm"]),
-                      key=lambda i:speed_key(trials[i]))
-        safe = sorted((i for i in ids if len(checks[i]) == target and all(map(valid,checks[i]))),
-                      key=lambda i:field_key(checks[i]))
-        return list(dict.fromkeys(fast[:burst_count] + safe[:1]))
+    # Use the same shortlist for the target and all reference opponents.
+    # Keep an equal-slot exchange even if a noisy probe favors a full reshuffle.
+    field = {i:field_key(rows) for i, rows in checks.items()
+             if len(rows) == target and all(map(valid, rows))
+             and valid(trials[i]) and not trials[i]["storm"]}
 
-    selected = {0, *shortlist(range(count), 2)}
-    selected.update(r["layout"] for r in results)
-    # Preserve search diversity in sole-weapon and multi-weapon builds.
-    for group in _weapon_groups(weapon_counts, count):
-        selected.update(shortlist(group["indices"], 1))
+    def rank(i):
+        return (field[i][0] > field.get(0, (0,))[0], speed_key(trials[i]), field[i])
+
+    selected = {0}
     for group in formations:
-        selected.update(shortlist(group["indices"], 2))
+        fast = sorted((i for i in group["indices"] if i in field), key=rank)
+        if not fast:
+            continue
+        safe = min(fast, key=field.get)
+        priority = []
+        swap = group["name"] == "仓库换阵"
+        if swap:
+            direct = next((i for i in fast if _direct(original, review_boards[i])), None)
+            if direct is not None:
+                priority.append(direct)
+        if field[safe][0] < field[fast[0]][0]:
+            priority.append(safe)
+        if swap:
+            selected.update(diverse(fast, families, 3 + extra_slots(count), priority=priority))
+        else:
+            selected.update(diverse(fast, None, 2 + int(count>128), priority=priority))
+    for group in _weapon_groups(weapon_counts, count):
+        ids = set(group["indices"]) & field.keys()
+        if ids and not ids.intersection(selected):
+            selected.add(min(ids, key=rank))
 
-    # The original battle finalists already have fresh-seed validation results.
     validation_seed = seed + 1013904223
-    bench = run(dict(pairs=[[i,target] for i in sorted(selected)], samples=samples,
-                     seed=validation_seed, benchmark=True))
-    tested = {(r["layout"],r["enemy"]):r for r in results}
-    missing = [[i,e] for i in sorted(selected) for e in range(target) if (i,e) not in tested]
-    if missing:
-        for row in run(dict(pairs=missing, samples=samples, seed=validation_seed)):
-            tested[row["layout"],row["enemy"]] = row
+    batch = dict(pairs=[[i,target] for i in sorted(selected)], samples=samples,
+                 seed=validation_seed, benchmark=True)
+    if timeline:
+        batch["timeline"] = True
+    bench = run(batch)
+    if profile_hp:
+        _profiles(bench, profile_hp, samples)
+    pairs = [[i,e] for i in sorted(selected) for e in range(target)]
+    tested = {(r["layout"],r["enemy"]):r
+              for r in run(dict(pairs=pairs, samples=samples, seed=validation_seed))}
     measured = {}
     for row in bench:
         i = row["layout"]
@@ -138,14 +240,27 @@ def compare(run, names, enemies, samples, probe, seed, preview, results,
                            if row.get("killMs") is not None else None, kills=row["outcomes"].count("W"),
                            damage=row["offense"], wins=sum(r["outcomes"].count("W") for r in checks[i]),
                            per_enemy=[r["outcomes"].count("W") for r in checks[i]])
+        if timeline:
+            measured[i]["timelines"] = row.get("timelines")
+        if "profile_ms" in row:
+            measured[i]["profile_ms"] = row["profile_ms"]
         current = dict(review_boards[i])
         measured[i].update(
             off=[name for k, name in source_names.items() if k in original and k not in current],
             on=[name for k, name in source_names.items() if k in current and k not in original])
     speed = {r["layout"]:r for r in bench}
+    comparison_count = max(1, len(measured) - 1)
+    moves = selected.intersection(formations[0]["indices"])
+    if timeline and 0 in measured:
+        identical = {i for i in moves if i in measured
+                     and _same_fight(speed[0], speed[i], checks[0], checks[i])}
+        for i in identical:
+            del measured[i]
+        if identical and identical == moves:
+            formations[0]["indices"] = []
     for i, row in measured.items():
         row["stable"] = bool(i and 0 in measured and row["wins"] >= measured[0]["wins"]
-                             and reliable_gain(speed[0], speed[i], len(measured)-1))
+                             and reliable_gain(speed[0], speed[i], comparison_count))
     comparisons = []
     for group in formations:
         choices = [i for i in group["indices"] if i in measured]
@@ -159,5 +274,8 @@ def compare(run, names, enemies, samples, probe, seed, preview, results,
         fast = min(stable or safe or choices, key=lambda i:speed_key(speed[i]))
         best = min(choices, key=lambda i:(-measured[i]["wins"], speed_key(speed[i])))
         comparisons.append(dict(name=group["name"], fast=measured[fast], best=measured[best]))
-    return dict(base=measured.get(0), groups=comparisons, samples=samples, n=target*samples,
-                formation_review=True, review_counts={g["name"]:len(g["indices"]) for g in formations})
+    comparison = dict(base=measured.get(0), groups=comparisons, samples=samples, n=target*samples,
+                      formation_review=True, review_counts={g["name"]:len(g["indices"]) for g in formations})
+    if timeline:
+        comparison["comparisons"] = comparison_count
+    return comparison

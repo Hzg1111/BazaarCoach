@@ -97,6 +97,17 @@ public static class PveTransportTests
                 Check((string)result["message"] == "三只野怪", "UTF8 response");
                 Check(File.ReadAllLines(log).SequenceEqual(new[] { "start", "refresh 事件42" }),
                       "Unexpected or automatic command");
+                pipe.RequestRefresh((string)info["key"],3250,4);
+                var threshold=Wait(pipe, "ready");
+                Check((int)threshold["targetHp"] == 3250 && (int)threshold["targetRequest"] == 4,
+                      "Lost training HP or request number in transit");
+                foreach(int limit in PveView.Limits)
+                {
+                    pipe.RequestRefresh((string)info["key"],limit:limit);
+                    var response=Wait(pipe,"ready");
+                    Check((int)response["limit"]==limit && response["targetHp"]==null,
+                          "Search limit was interpreted as training HP");
+                }
                 pipe.RequestRefresh("crash");
                 Wait(pipe, "error");
                 pipe.Stop(3000);
@@ -136,6 +147,16 @@ public static class PveTransportTests
         ((JArray)next["cards"]).RemoveAt(0);
         Check(ReportPage.Bind(next) == null, "Incomplete click reserved for next page");
         var page = ReportPage.Bind(input);
+        var moved = (JObject)input.DeepClone();
+        moved["cards"][1]["socket"] = "Socket_0";
+        page.BeginRead(moved);
+        var settled = (JObject)moved.DeepClone();
+        settled["cards"][1]["attributes"] = new JObject { {"CritChance",58}, {"PercentCooldownReduction",13} };
+        Check(!page.ConfirmRead(settled) && page.Reading, "Calibrated before a moved card's stats arrived");
+        Check(page.ConfirmRead((JObject)settled.DeepClone()) && !page.Reading, "Stable read never completed");
+        Check(!page.ConfirmRead(settled), "Dragging alone scheduled another calculation");
+        page.BeginRead(input);
+        Check(!page.ConfirmRead(new JObject()), "Read leaked into a different event");
         next = (JObject)input.DeepClone();
         next["cards"][1]["socket"] = "Socket_5";
         ((JArray)next["cards"]).RemoveAt(2);

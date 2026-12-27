@@ -22,7 +22,7 @@ internal static class CoachSnapshot
     };
     // Instance attributes on choice pages. Combat-only modifiers can be absent.
     private static readonly HashSet<string> CardStats = new HashSet<string> {
-        "Damage", "DamageAmount", "CritChance", "Multicast", "CooldownMax", "AmmoMax",
+        "Damage", "DamageAmount", "CritChance", "Multicast", "CooldownMax", "Ammo", "AmmoMax",
         "ShieldApplyAmount", "BurnApplyAmount", "PoisonApplyAmount", "HealAmount",
         "Lifesteal", "RegenApplyAmount", "ChargeAmount", "HasteAmount", "SlowAmount",
         "FreezeAmount", "ReloadAmount", "PercentCooldownReduction", "FlatCooldownReduction",
@@ -73,10 +73,9 @@ internal static class CoachSnapshot
                 {
                     string key = pair.Key.ToString();
                     if ((offered && key == "BuyPrice") || (mine && !offered && kind == "Item" && key == "SellPrice")
-                        // This stack belongs to the skill, not to the weapon that
-                        // happened to be in play when the user opened the report.
-                        || (mine && !offered && kind == "Skill" && key == "Custom_1"
-                            && card.Template.InternalName == "Inexorable")
+                        // Read skill stacks separately. The engine selects which
+                        // counters belong to persistent skill auras.
+                        || (mine && !offered && kind == "Skill" && key == "Custom_1")
                         || CardStats.Contains(key) || key.StartsWith("Quest_", StringComparison.Ordinal))
                         attributes[key] = pair.Value;
                 }

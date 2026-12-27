@@ -103,6 +103,27 @@ def check(game, app, worker=None):
         require(rows[0]["hits"] == rows[1]["hits"], "Stash weapon lost accumulated crit")
         return sum(rows[0]["hits"])
 
+    def growth_from_stash(skill, item, stat, metric):
+        data = template(item, "Item")
+        base = data["Tiers"]["Bronze"]["Attributes"][stat]
+        def copy(key, section, value):
+            return dict(id=key, owner="player", template=data["Id"], name=item, type="Item",
+                        section=section, socket="Socket_0", tier="Bronze",
+                        tags=data.get("Tags") or [], attributes={stat:value})
+        growth = template(skill, "Skill")
+        cards = [copy("a","Hand",base+11), copy("b","Stash",base),
+                 dict(id="c", owner="player", template=growth["Id"], name=skill, type="Skill",
+                      tier="Gold", attributes={"Custom_1":11})]
+        state = dict(run=dict(day=6, hour=1), state=dict(selection=[]), cards=cards,
+                     player=dict(hero="Vanessa", attributes=dict(HealthMax=900, Level=5)))
+        warnings = []
+        packet = engine.request(state, [{"a":0}, {"b":0}], [dummy], warnings)
+        with engine.worker(packet, warnings) as send:
+            rows = send(dict(pairs=[[0,0],[1,0]], seed=42, samples=2, benchmark=True))
+        require(not warnings and all(not r["errors"] and not r["unsupported"] for r in rows),
+                (skill, warnings, rows))
+        require(rows[0][metric] == rows[1][metric] > 0, (skill, rows))
+
     def toxic_blowgun(displayed):
         data = template("Blowgun", "Item")
         attrs = {"DamageAmount": 52}
@@ -125,6 +146,9 @@ def check(game, app, worker=None):
         print("Toxic Blowgun converged with and without the displayed doubled poison")
         require(crit_from_stash(8) > crit_from_stash(2), "Accumulated skill crit did not apply")
         print("Accumulated skill crit matches in hand and stash across 64 paired seeds")
+        growth_from_stash("Augmented Weaponry", "Katana", "DamageAmount", "offense")
+        growth_from_stash("Augmented Defenses", "Pearl", "ShieldApplyAmount", "shield")
+        print("Accumulated skill damage and shield follow replacements from stash")
         reference = run(solo)
         hand = run(adjacent)
         stash = run(stored_pair)

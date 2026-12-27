@@ -270,7 +270,6 @@ public static partial class ActionExecutor
             case TActionCardFreeze freeze:
             {
                 var amount = ResolveOr(engine, host, freeze.Value, ECardAttributeType.FreezeAmount);
-                var frozen = new List<CardInstance>();
                 var targets = Cards(engine, freeze.Target, host,
                                     freeze.TargetCount, CountAttribute(action)).ToList();
                 if (freeze.Target is TTargetCardRandom { Conditions: null } drawn
@@ -280,12 +279,15 @@ public static partial class ActionExecutor
                 {
                     engine.RecordEffectExecution("CardFreeze", host, target);
                     var landed = Reduced(target, amount, ECardAttributeType.PercentFreezeReduction);
-                    if (landed <= 0) continue;
-                    Accumulate(engine, target, ECardAttributeType.Freeze, landed, host);
-                    frozen.Add(target);
+                    if (landed > 0)
+                        Accumulate(engine, target, ECardAttributeType.Freeze, landed, host);
                 }
                 coverage.Executed("CardFreeze");
-                Announce<TTriggerOnCardPerformedFreeze>(engine, host, frozen);
+                // Ice Pick gains damage even when Sitting Duck prevents the entire
+                // freeze. Notify once per valid target; only an actual duration
+                // change above can fire an attribute-change listener or pause a card.
+                if (amount > 0)
+                    Announce<TTriggerOnCardPerformedFreeze>(engine, host, targets);
                 return;
             }
 
@@ -332,6 +334,10 @@ public static partial class ActionExecutor
                     if (!AttributeApplicable(target, modify.AttributeType)) continue;
                     var current = target.GetAttributeValue(modify.AttributeType) ?? 0;
                     var delta = CombatEngine.ModifierDelta(modify.Operation, current, value);
+                    // Icebreaker and other cleanses subtract 1,000,000 ms. A
+                    // negative balance would silently cancel subsequent freezes.
+                    if (modify.AttributeType == ECardAttributeType.Freeze && delta < 0)
+                        delta = Math.Max(delta, -Math.Max(0, current));
                     Accumulate(engine, target, modify.AttributeType, delta, host, modify.Duration);
                     if (engine.Lapsing(modify.Duration) is { } until && delta != 0
                         && modify.AttributeType != ECardAttributeType.Ammo)
@@ -909,7 +915,7 @@ public static partial class ActionExecutor
     }
 
     /// <summary>
-    /// Fires a "when a card performs X" trigger once per card actually affected,
+    /// Fires a "when a card performs X" trigger once per qualifying target,
     /// after the whole action has landed rather than between targets. A listener
     /// is free to slow or haste things itself, and running it mid-loop would have
     /// it react to a board the action has not finished changing.

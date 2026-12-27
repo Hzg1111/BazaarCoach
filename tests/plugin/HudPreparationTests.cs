@@ -140,6 +140,118 @@ public static class HudPreparationTests
             if(Directory.Exists(root)) Directory.Delete(root,true);
         }
     }
+    private static void CheckTarget()
+    {
+        var view=new PveView();
+        var hud=new PveHud(()=>{},()=>{},i=>{},"F9",100,i=>{},i=>view.AdjustTarget(i,10f));
+        while(!hud.Prepared) Step(hud);
+        var report=JObject.Parse(@"{'status':'ready','key':'a','mode':'formation','samples':64,
+          'targetHp':2760,'autoHp':2760,'rows':[{'index':1,'name':'Original','kills':64,'recommended':true,'board':'AB','damage':2800}]}");
+        var rows=(JArray)report["rows"];
+        for(int i=0;i<3;i++)
+        {
+            if(i>0) rows.Add(new JObject {{"index",i+1},{"name","Alt"}});
+            var points=new JArray();
+            for(int j=0;j<=120;j++) points.Add(j*(30+i));
+            rows[i]["curve"]=points;
+        }
+        rows[0]["gain"]="五档平均快 0.42 秒";
+        view.Receive(report);
+        hud.Open(view);
+        Check(Field<Text>(hud,"advice").text.Contains("五档平均快 0.42 秒"),"Missing multi-HP gain");
+        int count=GameObject.Total;
+        var add=Field<CoachFace>(hud,"targetPlus");
+        var sub=Field<CoachFace>(hud,"targetMinus");
+        var reset=Field<CoachFace>(hud,"targetReset");
+        var label=Field<Text>(hud,"targetLabel");
+        Check(add.gameObject.activeInHierarchy && label.text=="估血 2760","Day estimate missing");
+        var graph=Field<DamageChart>(hud,"graph");
+        var mesh=new VertexHelper();
+        typeof(DamageChart).GetMethod("OnPopulateMesh",BindingFlags.NonPublic|BindingFlags.Instance)
+            .Invoke(graph,new object[]{mesh});
+        Check(mesh.currentVertCount>2000 && mesh.currentVertCount<4000,"Graph mesh size");
+        var values=Field<Text[]>(hud,"graphValues");
+        Check(values[2].text=="换阵 3840" && graph.Cursor==120,"30 second totals wrong");
+        graph.OnDrag(new UnityEngine.EventSystems.PointerEventData{position=new Vector2(140,20)});
+        Check(values[0].text=="原位 1800" && values[1].text=="换位 1860" && graph.Cursor==60,"Drag readout");
+        graph.OnPointerExit(null);
+        var chartSwitch=Field<CoachFace>(hud,"graphToggle");
+        chartSwitch.Click(); Check(!graph.gameObject.activeInHierarchy,"Chart would not collapse");
+        chartSwitch.Click(); Check(graph.gameObject.activeInHierarchy,"Chart would not reopen");
+        add.Click(); sub.Click(); add.Click();
+        report["targetHp"]=3000; report["targetRequest"]=1;
+        view.Receive(report);
+        report["targetHp"]=2760; report["targetRequest"]=2;
+        view.Receive(report);
+        add.Click(); hud.Paint(view);
+        Check(view.DraftHp==3250 && label.text=="血线 3250","Repeated adjustment failed");
+        Check(Field<Text[]>(hud,"hp")[0].text=="—","Old kills shown under new HP");
+        Check(!Field<Text>(hud,"advice").text.Contains("推荐") && !Field<CoachFace>(hud,"action").raycastTarget,
+              "Stale projection still allowed a recommendation or a retry");
+        report["targetHp"]=3250; report["basisHp"]=2760; report["targetRequest"]=4;
+        view.Receive(report); hud.Paint(view);
+        Check(!view.Adjusting && view.Projection && !view.CanFold && Field<Text>(hud,"hpHeading").text=="达标","Threshold presented as real kill");
+        reset.Click(); report["targetHp"]=2760; report["targetRequest"]=5;
+        view.Receive(report); hud.Paint(view);
+        Check(!view.Adjusting && view.DisplayHp==2760 && view.CanFold,"Reset failed");
+        sub.Click(); hud.Paint(view);
+        Check(view.DraftHp==2500,"Lower target failed");
+        Check(!view.ExpireTarget(12) && view.ExpireTarget(13) && view.DisplayHp==2760,"Lost reply left HUD locked");
+        sub.Click();
+        report["targetHp"]=2500; report["targetRequest"]=view.TargetRequest; report["status"]="running";
+        view.Receive(report); hud.Paint(view);
+        Check(!view.Adjusting && !add.raycastTarget,"Busy target accepted edits");
+        report["mode"]="pve"; report["key"]="b"; report["status"]="ready";
+        view.Receive(report); hud.Paint(view);
+        Check(!add.gameObject.activeInHierarchy && Field<Text>(hud,"nameHeading").text=="野怪",
+              "Target controls leaked onto monster report");
+        Check(!graph.gameObject.activeInHierarchy,"Chart leaked onto monster report");
+        Check(GameObject.Total==count,"Changing HP allocated new controls");
+        hud.Dispose();
+    }
+    private static void CheckTiers()
+    {
+        int calls=0, saved=0;
+        var hud=new PveHud(()=>{},()=>calls++,i=>{},"F9",100,i=>{},null,i=>saved=i);
+        while(!hud.Prepared) Step(hud);
+        int count=GameObject.Total;
+        var view=new PveView();
+        var report=JObject.Parse(@"{'status':'ready','key':'a','mode':'formation','samples':64,
+            'limit':24,'tested':17,'rosters':12,'targetHp':1700,'rows':[
+            {'index':1,'name':'原位','kills':64,'recommended':true,'board':'A B','damage':2000}]}");
+        view.Receive(report);
+        hud.Open(view);
+        var button=Field<CoachFace>(hud,"tierButton");
+        var overlay=Field<CoachFace>(hud,"tierOverlay");
+        var options=Field<CoachFace[]>(hud,"tierOptions");
+        var hint=Field<Text>(hud,"hint");
+        var label=Field<Text>(hud,"actionLabel");
+        Check(view.CanFold && hint.text.Contains("12阵容") && hint.text.Contains("17站位"),
+              "Confused the real number of combinations with the requested budget");
+        for(int i=options.Length-1;i>=0;i--)
+        {
+            button.Click();
+            Check(overlay.gameObject.activeInHierarchy,"Menu did not open");
+            options[i].Click();
+            Check(!overlay.gameObject.activeSelf && saved==PveView.Limits[i] &&
+                  view.Limit==saved && calls==0 && view.Current.Board=="A B","Tier triggered an implicit simulation");
+            Check(view.CanFold==(i==0) && (i==0 || label.text=="按此档模拟"),"Wrong tier refresh action");
+        }
+        button.Click();
+        hud.Hide();
+        hud.Open(view);
+        Check(!overlay.gameObject.activeSelf,"Stale tier popup");
+        report["mode"]="pve"; report["key"]="b";
+        view.Receive(report); hud.Paint(view);
+        button.Click(); options[2].Click();
+        Check(saved==128 && !view.CanFold,"PvE tier switch lost");
+        report["status"]="running";
+        view.Receive(report); hud.Paint(view);
+        button.Click();
+        Check(!button.raycastTarget && !overlay.gameObject.activeSelf && GameObject.Total==count,
+              "Busy report switched tiers or rebuilt controls");
+        hud.Dispose();
+    }
     public static void Run()
     {
         var hud=Create();
@@ -177,6 +289,8 @@ public static class HudPreparationTests
             }
         }
         CheckUpdates(view);
+        CheckTarget();
+        CheckTiers();
         Console.WriteLine("PASS: "+stages+" stages, early open and cancellation, update controls, no new controls on open");
     }
 }

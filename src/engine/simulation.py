@@ -45,21 +45,34 @@ def _track_coverage(rows, seen, benchmark=False):
     return rows
 
 
-def _finalists(rows, layouts):
-    """Always include the original. Reserve space for a pure move and a stash alternative."""
+def _families(state, boards, outputs=None):
+    """Count item combinations separately from layouts, even with duplicate copies."""
+    if outputs is None:
+        outputs = placements.output_ids(state)
+    templates = {c["id"]:c.get("template") or c.get("name") or c["id"]
+                 for c in state["cards"] if c.get("type") == "Item" and c.get("id")}
+    def signature(keys):
+        return tuple(sorted(templates[k] for k in keys))
+    families = []
+    for board in boards:
+        roster, core = placements.formation_group(board, outputs)
+        families.append((signature(roster), signature(core)))
+    return families
+
+
+def _finalists(rows, layouts, families=None):
+    """Keep the original and a real move, then test distinct changes of equipment."""
     baseline = set(dict(layouts[0]))
     candidates = sorted(rows, key=_rank, reverse=True)
-    keep = [0]
-    for swap in (False, True):
-        match = next((r["layout"] for r in candidates if r["layout"] and
-                      (set(dict(layouts[r["layout"]])) != baseline) == swap), None)
-        if match is not None:
-            keep.append(match)
+    moves, swaps = [], []
     for row in candidates:
-        if len(keep) >= 4:
-            break
-        if row["layout"] not in keep:
-            keep.append(row["layout"])
+        i = row["layout"]
+        if i and not row["errors"] and not row["unsupported"] and "X" not in row["outcomes"]:
+            (moves if set(dict(layouts[i])) == baseline else swaps).append(i)
+    budget = 4 + lineup_compare.extra_slots(len(layouts))
+    keep = [0, *moves[:1]]
+    keep.extend(lineup_compare.diverse(swaps, families, budget - len(keep)))
+    keep.extend(moves[1:1 + budget - len(keep)])
     return keep
 
 
@@ -160,11 +173,16 @@ def _weapon_counts(state, boards):
 
 
 def simulate(state, *, limit=24, samples=16, seed=41813, timeout=80,
-             formation_review=False, current=None):
+             formation_review=False, current=None, target_hp=None, timeline=False):
+    if target_hp is not None and (not formation_review or type(target_hp) is not int
+                                  or not 100 <= target_hp <= hero_hp.MAX_TARGET):
+        raise ValueError("靶血仅用于站位优化，范围为 100 到 100000")
     if not (1 <= limit <= 2048 and 1 <= samples <= 2048 and 0 <= seed <= 1000000000):
         raise ValueError("站位数和样本数须在 1–2048，种子须在 0–1000000000")
     start = time.monotonic()
-    search = placements.generate(state, limit=limit)
+    pool = opponents.choose(state, limit=3)
+    enemies = [e for e in pool["enemies"] if not e["unknown"]]
+    search = placements.generate(state, limit=limit, enemies=enemies)
     boards = search["layouts"]
     if not boards:
         raise ValueError("；".join(search["warnings"]) or "无可行站位")
@@ -172,11 +190,9 @@ def simulate(state, *, limit=24, samples=16, seed=41813, timeout=80,
     if len(boards) != len(search["layouts"]):
         search["warnings"].append("已排除持有物品或仓库容量不符的站位")
         search["exhaustive"] = False
-    pool = opponents.choose(state, limit=3)
     if pool["mode"] != ("stress" if formation_review else "pve"):
         raise ValueError("事件已变化，请重新打开模拟")
     warnings = [*search["warnings"], *pool["warnings"]]
-    enemies = [e for e in pool["enemies"] if not e["unknown"]]
     if not enemies:
         raise ValueError(" ".join(warnings) or "没有可匹配的参考敌阵")
     if pool["mode"] == "pve":
@@ -187,6 +203,7 @@ def simulate(state, *, limit=24, samples=16, seed=41813, timeout=80,
             enemy["zh"] = client_text.lookup(card).get("name")
         enemies.sort(key=lambda e: e["index"] != 3)
     names = _item_names(state, boards)
+    families = _families(state, boards, search.get("outputs"))
     labels = [" ".join(f"{pos}·{names[k]}" for k, pos in board) or "空场" for board in boards]
     # Only the formation report needs a neutral target. Avoid benchmarking
     # every PvE encounter or testing cards that the player does not own.
@@ -194,6 +211,8 @@ def simulate(state, *, limit=24, samples=16, seed=41813, timeout=80,
     estimate = {}
     if formation_review:
         estimate = hero_hp.estimate(state["run"]["day"])
+        if target_hp is not None:
+            estimate["hp"] = target_hp
         estimate["items"] = battle_engine.add_training_target(packet, estimate)
     probe = max(2, min(12, samples//8))
     if current is not None and not current():
@@ -201,10 +220,17 @@ def simulate(state, *, limit=24, samples=16, seed=41813, timeout=80,
     with battle_engine.worker(packet, warnings, timeout=timeout) as execute:
         coverage = {}
         def run(batch):
-            # Stop an obsolete report between batches.
-            if current is not None and not current():
-                raise battle_engine.Superseded("局面已变化")
-            return _track_coverage(execute(batch), coverage, batch.get("benchmark", False))
+            # A large probe may cover 512 boards against three opponents.
+            # Keep seed pairs intact while letting a page change cancel it.
+            pairs = batch["pairs"]
+            step = max(1, 1024 // batch["samples"]) if current else len(pairs)
+            results = []
+            for offset in range(0, len(pairs), step):
+                if current is not None and not current():
+                    raise battle_engine.Superseded("局面已变化")
+                part = batch if step >= len(pairs) else dict(batch, pairs=pairs[offset:offset+step])
+                results.extend(_track_coverage(execute(part), coverage, batch.get("benchmark", False)))
+            return results
 
         pairs = [(l,e) for e in range(len(enemies)) for l in range(len(boards))]
         rows = run(dict(pairs=pairs, samples=probe, seed=seed))
@@ -213,26 +239,16 @@ def simulate(state, *, limit=24, samples=16, seed=41813, timeout=80,
             grouped[r["enemy"]].append(r)
         if any(r["unsupported"] or r["errors"] for r in rows):
             warnings.append("部分初筛战斗有未覆盖效果或计算失败")
-        finalists = {i:_finalists(grouped[i], boards) for i in range(len(enemies))}
-        # For formation review, use the same finalists across all opponents.
-        if formation_review:
-            rank = []
-            for li in range(len(boards)):
-                matches = [grouped[i][li] for i in range(len(enemies))]
-                rank.append(dict(layout=li, outcomes="".join(m["outcomes"] for m in matches),
-                                 errors=any(m["errors"] for m in matches),
-                                 unsupported=any(m["unsupported"] for m in matches),
-                                 hp=sum(m["hp"] for m in matches), enemy_hp=sum(m["enemy_hp"] for m in matches),
-                                 ms=sum(m["ms"] for m in matches)))
-            common = _finalists(rank, boards)
-            finalists = {i:common for i in range(len(enemies))}
-        finals = [(li,i) for i, ls in finalists.items() for li in ls]
-        validation = run(dict(pairs=finals, samples=samples, seed=seed+1013904223))
         compare = {}
         if formation_review:
+            auto = timeline and estimate["hp"] == hero_hp.training_hp(state["run"]["day"])
             compare = lineup_compare.compare(run, labels, enemies, samples, probe, seed,
-                                             rows, validation, _weapon_counts(state, boards),
-                                             boards, names)
+                                             rows, _weapon_counts(state, boards), boards, names,
+                                             timeline=timeline, profile_hp=estimate["hp"] if auto else None,
+                                             families=families)
+        else:
+            finals = [(li,i) for i in range(len(enemies)) for li in _finalists(grouped[i], boards, families)]
+            validation = run(dict(pairs=finals, samples=samples, seed=seed+1013904223))
     reports = []
     if not formation_review:
         for i, enemy in enumerate(enemies):
@@ -241,7 +257,8 @@ def simulate(state, *, limit=24, samples=16, seed=41813, timeout=80,
             reports.append(report)
             if any("error" in row or row["unsupported"] for row in report["results"]):
                 warnings.append("部分复测结果受未覆盖机制影响")
-    return dict(mode=pool["mode"], tested=len(boards), total=search["total"], exhaustive=search["exhaustive"],
+    return dict(mode=pool["mode"], tested=len(boards), limit=limit, rosters=len({r for r, _ in families}),
+                total=search["total"], exhaustive=search["exhaustive"],
                 probe=probe, samples=samples, seed=seed, damage=estimate, comparison=compare,
                 reports=reports, warnings=list(dict.fromkeys(warnings)),
                 elapsed=round(time.monotonic()-start, 3))

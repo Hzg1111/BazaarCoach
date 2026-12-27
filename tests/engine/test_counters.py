@@ -32,6 +32,34 @@ def fixture(**attrs):
 
 
 class CounterTests(unittest.TestCase):
+    def test_legacy_growth_stack_is_not_guessed_from_a_fielded_item(self):
+        for name, stat in (("Augmented Weaponry", "伤害"), ("Augmented Defenses", "护盾")):
+            packet = fixture(Custom_3=5, Custom_4=2, Custom_9=7)
+            skill = packet["player"]["cards"][-1]
+            skill["name"] = name
+            self.assertEqual(engine._counter_gaps(packet), {2: "缺少技能累计" + stat})
+            skill["overrides"] = {"Custom_1": 0}
+            self.assertFalse(engine._counter_gaps(packet))
+
+    def test_legacy_aggregate_ammo_effect_does_not_modify_stored_damage(self):
+        cards = [dict(c, owner="player", section="Stash" if c["id"]=="c" else "Hand",
+                      attributes={"DamageAmount":25}) for c in fixture()["player"]["cards"]]
+        cards[0]["attributes"]["AmmoMax"] = 4
+        state = dict(player=dict(hero="Vanessa", attributes=dict(HealthMax=300)),
+                     state=dict(selection=[]), cards=cards)
+        def outputs(card):
+            return [("hand","DamageAmount")] if card["type"] == "Skill" else []
+        with patch.object(engine.formation, "ammo_outputs", outputs):
+            warnings = []
+            old = engine.player_side(state, warnings)["cards"]
+            self.assertTrue(warnings)
+            self.assertTrue(all("DamageAmount" not in c["observed"] for c in old[:2]))
+            self.assertEqual(old[2]["observed"]["DamageAmount"], 25)
+            cards[0]["attributes"]["Ammo"] = 0
+            current = engine.player_side(state, [])["cards"]
+            self.assertEqual(current[0]["currentAmmo"], 0)
+            self.assertEqual(current[0]["observed"]["DamageAmount"], 25)
+
     def test_growth_stays_on_skill_and_missing_stacks_exclude_only_stash(self):
         packet = fixture(Custom_3=5, Custom_4=2, Custom_9=7)
         cards = packet["player"]["cards"]

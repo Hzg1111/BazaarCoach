@@ -38,6 +38,7 @@ _OBSERVED = card_stats._FIELDS | {"SellPrice", "PercentCooldownReduction", "Flat
                                  "PoisonCrit", "RegenCrit"} | {f"Quest_{n}" for n in range(1, 13)}
 _RAGE = "4472da8a-26a3-4e10-bd9a-e93c2e22f19c"
 _COUNTERS = {"Custom_3": "累计获得金币", "Custom_4": "累计购入武器数", "Custom_9": "累计转化试剂数"}
+_GROWTH_SKILLS = {"Inexorable": "暴击", "Augmented Weaponry": "伤害", "Augmented Defenses": "护盾"}
 
 
 @lru_cache(maxsize=1)
@@ -61,6 +62,9 @@ def player_side(state, warnings):
         raise ValueError("缺少己方生命值")
     selected = set(state["state"]["selection"])
     cards = []
+    hand = []
+    missing_ammo = False
+    hand_outputs = set()
     for c in state["cards"]:
         if c.get("owner") != "player" or c["id"] in selected:
             continue
@@ -74,20 +78,39 @@ def player_side(state, warnings):
             raise ValueError("格子效果位置缺失")
         observed = {k: v for k, v in (c.get("attributes") or {}).items()
                     if type(v) is int and k in _OBSERVED}
-        if "Multicast" in observed and formation.ammo_multicast(c):
-            # The engine reloads at combat start and re-evaluates the aura then.
-            observed.pop("Multicast")
+        # The snapshot shows the ammo *before* combat refill. Keep it separate
+        # from permanent modifiers. In particular, zero is not a missing value.
+        ammo = (c.get("attributes") or {}).get("Ammo")
+        has_ammo = type(ammo) is int and ammo >= 0
+        in_hand = kind == "Item" and c.get("section") == "Hand"
+        if in_hand:
+            hand.append(observed)
+            missing_ammo |= not has_ammo and observed.get("AmmoMax", 0) > 0
+        if not has_ammo or kind == "Skill":
+            for scope, key in formation.ammo_outputs(c):
+                if scope == "self" and not has_ammo:
+                    observed.pop(key, None)
+                elif scope == "hand" and (in_hand or kind == "Skill"):
+                    hand_outputs.add(key)
         cards.append(dict(id=c["id"], template=str(c.get("template") or "").lower(),
                           type=kind, tier=c.get("tier"), name=c["name"],
                           slot=int(slot[1]) if slot else 0, tags=c.get("tags") or [],
                           enchant=None if c.get("enchant") == "None" else c.get("enchant"),
                           observed=observed))
-        if kind == "Skill" and c["name"] == "Inexorable":
+        if has_ammo:
+            cards[-1]["currentAmmo"] = ammo
+        if kind == "Skill" and c["name"] in _GROWTH_SKILLS:
             # Its aura reads the accumulated counter before the opening trigger.
-            # Install it before fitting the original board, never per weapon.
+            # Install it before fitting the original board, never per item.
             stack = (c.get("attributes") or {}).get("Custom_1")
             if type(stack) is int and stack >= 0:
                 cards[-1]["overrides"] = {"Custom_1": stack}
+    if missing_ammo and hand_outputs:
+        # Legacy aggregate ammo bonuses affect the field, not stored items.
+        for attrs_seen in hand:
+            for key in hand_outputs:
+                attrs_seen.pop(key, None)
+        warnings.append("旧快照缺少当前弹药，不能区分弹药加成与永久加成")
     if not any(c["type"] == "Item" for c in cards):
         raise ValueError("没有可比较的场上或仓库物品")
     if not any(c["observed"] for c in cards):
@@ -131,13 +154,15 @@ def _counter_gaps(packet):
     """Protect the baseline fit and exclude only affected stash alternatives."""
     player, layouts = packet["player"], packet["layouts"]
     gaps = {}
-    if layouts and any(c.get("name") == "Inexorable" and c["type"] == "Skill" and
-                       "Custom_1" not in c.get("overrides", {}) for c in player["cards"]):
-        # Legacy snapshots still carry the original items' displayed crit.
+    missing = [_GROWTH_SKILLS[c["name"]] for c in player["cards"]
+               if c["type"] == "Skill" and c.get("name") in _GROWTH_SKILLS
+               and "Custom_1" not in c.get("overrides", {})]
+    if layouts and missing:
+        # Legacy snapshots still carry the original items' displayed value.
         # It cannot establish how much a different item would inherit.
         for i, board in enumerate(layouts):
             if board.keys() - layouts[0].keys():
-                gaps[i] = "缺少技能累计暴击"
+                gaps[i] = "缺少技能累计" + "、".join(missing)
     if _COUNTERS.keys() <= player["attrs"].keys():
         return gaps
     for card in player["cards"]:

@@ -5,7 +5,7 @@ using System.IO;
 // anchored to folders provided by the host, never the working directory or PATH.
 internal sealed class RuntimePaths
 {
-    internal const string Version = "2.1.4";
+    internal const string Version = "2.1.6";
     internal readonly string Root, Engine, Script, Python, Shell, Snapshot;
 
     internal RuntimePaths(string bepInEx, string appData, string testPython = null)

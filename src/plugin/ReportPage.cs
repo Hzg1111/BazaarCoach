@@ -6,6 +6,19 @@ internal sealed class ReportPage
 {
     private readonly JToken run, state, hero;
     private readonly JObject[] choices;
+    private JObject pending;
+
+    // A move can change sockets first and deliver the resulting aura attributes
+    // on the next server update. Only explicit simulations use this check.
+    internal bool Reading { get { return pending != null; } }
+    internal void BeginRead(JObject frame) { pending = frame; }
+    internal bool ConfirmRead(JObject frame)
+    {
+        if (pending == null || !Matches(frame)) return false;
+        bool same = JToken.DeepEquals(pending, frame);
+        pending = same ? null : frame;
+        return same;
+    }
 
     private ReportPage(JObject frame, JObject[] offered)
     {

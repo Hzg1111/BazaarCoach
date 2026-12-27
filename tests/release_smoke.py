@@ -82,9 +82,9 @@ def simulate(game, tmp, mode):
             need(info["status"] == "info" and info["mode"] == mode, info)
             if mode == "pve":
                 need(all(r["hp"] == 0 for r in info["rows"]), "Base HP leaked during loading")
-            for samples in (16, 64):
+            for limit, samples in ((24, 16), (64, 16), (64, 64)):
                 write()
-                proc.stdin.write("refresh " + info["key"] + "\n")
+                proc.stdin.write(f"refresh {info['key']} limit={limit}\n")
                 proc.stdin.flush()
                 start = time.monotonic()
                 while True:
@@ -92,7 +92,9 @@ def simulate(game, tmp, mode):
                     if msg["status"] != "running":
                         break
                 need(msg["status"] == "ready" and msg["samples"] == samples and len(msg["rows"]) == 3, msg)
+                need(msg["limit"] == limit and 0 < msg["rosters"] <= msg["tested"] <= limit, msg)
                 if mode == "pve":
+                    need(all("curve" not in r for r in msg["rows"]), "Chart on a monster report")
                     need(all(r.get("hp") and r["win"] >= 0 for r in msg["rows"]), msg)
                     rows = {r["index"]: r for r in msg["rows"]}
                     need(rows[1]["hp"] == 5760 and rows[1]["preset_hp"] == 2550, "Thug aura mismatch")
@@ -103,6 +105,19 @@ def simulate(game, tmp, mode):
                 else:
                     need(any(r["recommended"] and r["board"] for r in msg["rows"]) and
                          all(r["win"] < 0 and r["damage"] >= 0 for r in msg["rows"]), msg)
+                    curves = [r["curve"] for r in msg["rows"]]
+                    need(all(len(c) == 121 and c == sorted(c) and c[-1] > 0 for c in curves), "Incomplete chart")
+                    targets = [3000, msg["basisHp"], 3000, 3250, 5000, msg["basisHp"]]
+                    for ticket, hp in enumerate(targets,1):
+                        proc.stdin.write(f"refresh {info['key']} {hp} {ticket}\n")
+                    proc.stdin.flush()
+                    for ticket, hp in enumerate(targets,1):
+                        cached = result.get(timeout=5)
+                        need(cached["status"] == "ready" and cached["targetHp"] == hp and cached["targetRequest"] == ticket
+                             and cached["basisHp"] == msg["basisHp"] and cached["samples"] == samples
+                             and all(cached[k] == msg[k] for k in ("limit", "rosters", "tested"))
+                             and [r["curve"] for r in cached["rows"]] == curves, "Threshold reran the fight")
+                    need(cached["rows"] == msg["rows"], "Lost original score or selected boards")
                 print(f"{mode}, {samples} trials, {len(msg['rows'])} rows, {time.monotonic()-start:.2f}s", flush=True)
             # A sale on this page marks the report stale without starting a new simulation.
             data["cards"].pop()

@@ -8,7 +8,7 @@
 
 一次快捷键或点击请求只针对当前页面。Unity 主线程读取可见选项和己方状态，后台写入最新快照，写入完成后才允许启动 Python。每次会话用随机会话标识隔离。C# 和 Python 使用标准输入输出管道，Python 与独立战斗进程也使用本地管道。没有监听端口或控制游戏的指令。
 
-窗口活动时每 0.6 秒检查牌面，保留同页变动前的结果。收起已完成的战报时会保留最多 15 秒，以便快速回看。退出事件、超时或子进程异常时释放会话。战斗进程限制两路并行并使用较低优先级。检查安装时会主动运行一场本机测试，不需要玩家快照。
+手动模拟时隔 0.25 秒复读一次，连续两次牌位和属性一致才提交。窗口活动时每 0.6 秒检查牌面，保留同页变动前的结果。收起已完成的战报时会保留最多 15 秒，以便快速回看。退出事件、超时或子进程异常时释放会话。战斗进程限制两路并行并使用较低优先级。检查安装时会主动运行一场本机测试，不需要玩家快照。
 
 ## 构建
 
@@ -50,12 +50,18 @@ python -B -X utf8 scripts/release.py --source-only
 python -B -X utf8 tests/release_smoke.py --game $game --zip dist/BazaarCoach-2.1.4-win-x64.zip
 ```
 
-游戏内已安装同版插件时，以下命令可对照真实卡库检查野怪。也可以给两条命令追加 `--app <解压目录>/payload/BepInEx/BazaarCoach` 测试未安装的完整包。用例会额外启动本机计算进程，建议在没有战斗时执行。
+游戏内已安装同版插件时，以下命令可对照真实卡库检查野怪。也可以给命令追加 `--app <解压目录>/payload/BepInEx/BazaarCoach` 测试未安装的完整包。用例会额外启动本机计算进程，建议在没有战斗时执行。
 
 ```powershell
 python -B -X utf8 tests/transform_combat.py --game $game
 python -B -X utf8 tests/tag_combat.py --game $game
+python -B -X utf8 tests/aura_order_combat.py --game $game
+python -B -X utf8 tests/ammo_combat.py --game $game
+python -B -X utf8 tests/timing_combat.py --game $game
+python -B -X utf8 tests/timeline_combat.py --game $game
 python -B -X utf8 tests/control_combat.py --game $game
+python -B -X utf8 tests/freeze_trigger_combat.py --game $game
+python -B -X utf8 tests/stash_combat.py --game $game
 python -B -X utf8 tests/destruction_combat.py --game $game
 python -B -X utf8 tests/monster_audit.py --game $game --samples 16
 python -B -X utf8 tests/monster_audit.py --game $game --samples 64 --stress --json build/audit.json
@@ -67,7 +73,15 @@ python -B -X utf8 tests/monster_audit.py --game $game --samples 64 --stress --js
 
 标签回归测试从多个初始棋盘复测相同目标站位，比较钢琴相邻、移开及入仓后的加伤。先还原模板与附魔，自当前光环结算结果中识别临时标签，再拟合属性。对照组的永久额外伙伴标签在更换布局后仍应保留。
 
-站位推荐先要求参考野怪胜场不减少。使用独立于初筛的同种子复测结果，对击杀次数、同种子下均击杀的耗时或均未击杀的伤害进行单侧配对符号检验，按复测候选数校正 5% 门槛。接近的方案可手动查看。
+仓库测试用相同的持牌集合切换上阵物品，分别核对只数仓库和同时统计两区的效果。保留原仓库空隙，换下的物品优先填空，无法放下时才紧凑排列。战斗中仓库物品只能按模板参与被动效果，不能自行出手。冻结测试分别检查施放事件、实际增加的冻结时长和解除冻结后下一次出手时间。
+
+站位搜索先保留原位，用上场实例、相邻和方向目标、格子效果以及可能改变结算的同帧顺序合并重复候选。优先保留同尺寸原格替换。变形或动态触发来源等无法确定目标的情况按完整站位区分。
+
+战报以 `refresh <key> limit=N` 请求 24、64、128、256 或 512 个站位。切档只保存选择，点击模拟时才发请求。原始数字参数仍用于移动血线。回包中 `limit` 是请求上限，`tested` 是实际候选数，`rosters` 按上场模板及其数量去重。各档沿用较低档候选，按武器、直伤、灼烧与剧毒来源轮换组合。复测时单独给原阵换位留名额，仓库方案先比较不同输出来源，每种上场组合只取一个代表。
+
+同日估血初筛从同一条伤害曲线提取估血的 100%、125%、150%、175%、200% 五个首次达标时间，达到最后一档就停止延长。复测保留完整 30 秒曲线，每个种子只贡献一个五档均值，未达到的档位计 30 秒。手选血线按单档比较，野怪用实际战斗胜负。
+
+推荐要求参考野怪胜场及主血线击杀数不下降。击杀数相等时，主血线允许的平均用时回退上限为 200 毫秒和原用时 2% 中的较大值。使用独立于初筛的同种子复测结果，对击杀次数、达标时间或未击杀时的伤害进行单侧配对符号检验，按复测候选数校正 5% 门槛。
 
 CI 不包含游戏资源，只验证不依赖客户端的部分。发布前还应在目标版本中实际确认工具栏对齐、快捷键、手动复测、快速切换事件、关闭战报和帧率表现。
 

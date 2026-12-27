@@ -168,10 +168,11 @@ public static class WriterTests
         finally { writer.Stop(TimeoutMs); }
     }
 
-    static StreamReader Open(string file)
+    static StreamReader Open(string file, bool replacing = false)
     {
-        // Windows can briefly refuse a new open while ReplaceFile is committing.
-        // Never mask a missing file, parsing failure or partially written content.
+        // Match the bridge's two brief retries during Windows ReplaceFile.
+        // Previous committed snapshots must always exist. Validate the entire
+        // JSON and its payload on every successful open.
         for (int i = 0; ; i++)
         {
             try
@@ -179,9 +180,10 @@ public static class WriterTests
                 return new StreamReader(new FileStream(file, FileMode.Open, FileAccess.Read,
                                                        FileShare.ReadWrite | FileShare.Delete));
             }
-            catch (IOException ex) when ((ex.HResult & 0xffff) == 32 && i < 50)
+            catch (IOException ex) when (i < 2 && ((ex.HResult & 0xffff) == 32 ||
+                   (ex.HResult & 0xffff) == 33 || (replacing && ex is FileNotFoundException)))
             {
-                Thread.Sleep(1);
+                Thread.Sleep(2);
             }
         }
     }
@@ -210,13 +212,13 @@ public static class WriterTests
                 using var previous = i == 0 ? null : Open(file);
                 var frame = Frame(i);
                 frame["payload"] = new string((char)('A' + i % 26), 32768);
-                writer.Post(frame, Start + i);
+                long ticket = writer.Post(frame, Start + i);
                 var timeout = Stopwatch.StartNew();
                 while (true)
                 {
                     if (i != 0 || File.Exists(file))
                     {
-                        using var current = Open(file);
+                        using var current = Open(file, i > 0 && writer.Published < ticket);
                         int value = Read(current);
                         reads++;
                         if (value == i) break;
@@ -229,6 +231,8 @@ public static class WriterTests
                     Check(Read(previous) == i - 1, "Open file was overwritten in place");
             }
             writer.Stop(TimeoutMs);
+            using (var final = Open(file))
+                Check(Read(final) == Frames-1, "Missing final committed snapshot");
             Check(Directory.GetFiles(dir).Length == 1, "Temporary files left after shutdown");
             Console.WriteLine("Atomic files: {0} frames, {1} reads, {2} old handles intact",
                               Frames, reads, Frames - 1);

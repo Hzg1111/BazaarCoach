@@ -16,19 +16,22 @@ def _entries(card):
         yield from (extra.get(group) or {}).values()
 
 
-def ammo_multicast(card):
-    """An out-of-fight ammo reading cannot calibrate a per-ammo multicast aura."""
+def ammo_outputs(card):
+    """Outputs that cannot be fitted from an old snapshot missing current ammo."""
     for entry in _entries(card):
         action = entry.get("Action") or {}
         value = action.get("Value") or {}
         if (action.get("$type") == "TAuraActionCardModifyAttribute"
-                and action.get("AttributeType") == "Multicast"
-                and (action.get("Target") or {}).get("$type") == "TTargetCardSelf"
-                and value.get("$type") == "TReferenceValueCardAttribute"
-                and value.get("AttributeType") == "Ammo"
-                and (value.get("Target") or {}).get("$type") == "TTargetCardSelf"):
-            return True
-    return False
+                and value.get("AttributeType") == "Ammo" and entry.get("WorksIn") != "CombatOnly"):
+            target = action.get("Target") or {}
+            if (value.get("$type") == "TReferenceValueCardAttribute"
+                    and (value.get("Target") or {}).get("$type") == "TTargetCardSelf"
+                    and target.get("$type") == "TTargetCardSelf"):
+                yield "self", action.get("AttributeType")
+            elif (value.get("$type") == "TReferenceValueCardAttributeAggregate"
+                  and (value.get("Target") or {}).get("TargetSection") == "SelfHand"
+                  and target.get("TargetSection") == "SelfHand"):
+                yield "hand", action.get("AttributeType")
 
 
 def _only_weapon(rule):

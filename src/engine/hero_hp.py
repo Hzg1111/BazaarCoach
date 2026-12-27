@@ -10,6 +10,12 @@ import card_stats
 _DEFAULT = (100, 150, 200, 250, 300, 350, 450, 500, 600, 700) + (800,) * 20
 _START_HP = 300
 
+# Rounded difference between opening HP and the day+1 level curve in a local
+# PvP sample (26–64 fights/day). No replay access is needed at runtime. Later
+# days had too few observations, so use two additional levels as a proxy.
+_BONUS = (0, 0, 0, 0, 0, 30, 50, 50, 160, 340, 800, 920, 1150, 1720)
+MAX_TARGET = 100000
+
 
 def _growth():
     gains = list(_DEFAULT)
@@ -46,3 +52,12 @@ def estimate(day: int) -> dict:
     hp = _START_HP + sum(gains[:day])
     return dict(day=day, level=day + 1, hp=hp, low=hp - gains[day - 1],
                 high=hp + gains[day] if day < len(gains) else hp)
+
+
+def training_hp(day):
+    """Default for the neutral formation target, never for preset encounters."""
+    base = estimate(day)
+    day = base["day"]
+    if day >= len(_BONUS):
+        return min(MAX_TARGET, estimate(day + 2)["hp"])
+    return min(MAX_TARGET, base["hp"] + _BONUS[day])

@@ -1,7 +1,8 @@
 """Manual PvE and owned-board reports for the in-game panel, over private stdio pipes.
 
-The parent may request the visible encounter with "refresh <key>" or quit
-with "stop". There is no command path back to the game, model or network.
+The parent requests a simulation with "refresh <key> [limit=N]". A numeric
+argument instead moves the HP threshold on the cached report. Quit with
+"stop". There is no command path back to the game, model or network.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -19,16 +20,26 @@ import time
 
 import battle_engine
 import client_text
+import damage_timeline
 import hero_hp
 from card_stats import _record
 import placements
 import simulation
 
 
+_LIMITS = {f"limit={n}": n for n in (24, 64, 128, 256, 512)}
+
+
 def _idle():
     return dict(key="", session="", seq=0, day=0, hour=0, status="idle",
-                mode="", targetHp=0, stale=False, samples=0, tested=0,
+                mode="", targetHp=0, stale=False, samples=0, limit=0, tested=0, rosters=0,
                 message="等待野怪选项或可调整的阵容", rows=[])
+
+
+def _counts(result):
+    """A search cap, distinct layouts and distinct sets of cards can all differ."""
+    return dict(limit=result.get("limit", 0), tested=result["tested"],
+                rosters=result.get("rosters", result["tested"]))
 
 
 def _read_frame_file(read):
@@ -121,13 +132,15 @@ def _event(state, *, check_board=True):
     return blake2s(json.dumps(identity, sort_keys=True).encode(), digest_size=12).hexdigest()
 
 
-def _formation_info(info):
-    target = hero_hp.estimate(info["day"])["hp"]
+def _formation_info(info, target=None):
+    default = hero_hp.training_hp(info["day"])
+    if target is None:
+        target = default
     rows = [dict(index=i, name=name, win=-1, best=-1, samples=0, wins=0, hp=target,
                  recommended=i == 1, damage=-1, seconds=-1, kills=0, metric="待测",
                  board="", reason="", moves="")
             for i, name in enumerate(("原位", "仅换位", "仓库换阵"), 1)]
-    return dict(info, mode="formation", targetHp=target, rows=rows, message="可比较当前持有的阵容")
+    return dict(info, mode="formation", targetHp=target, autoHp=default, rows=rows, message="可比较当前持有的阵容")
 
 
 def _information(state, key):
@@ -162,14 +175,14 @@ def _information(state, key):
     return info
 
 
-def _formation_summary(info, result):
+def _formation_summary(info, result, selected=None):
     """Only compare held boards with validated, same-seed benchmark results."""
     data, damage = result.get("comparison") or {}, result.get("damage") or {}
     samples = data.get("samples", 0)
     if (result.get("mode") != "stress" or not data.get("formation_review")
             or not samples or samples != result.get("samples") or damage.get("error")
             or damage.get("hp") != info["targetHp"]):
-        raise ValueError("同日估血靶复测不完整，暂不推荐调整")
+        raise ValueError("当前血量的复测不完整，暂不推荐调整")
 
     def valid(row):
         if not row or row.get("unsupported") or row.get("error") or not row.get("board"):
@@ -183,12 +196,14 @@ def _formation_summary(info, result):
 
     def output(row):
         # Overkill is not a speed gain. Damage ranks only nonlethal trials.
-        return row["kills"], -row["seconds"] if row["kills"] else row["damage"]
+        return row["kills"], -row.get("profile_ms", row["seconds"] * 1000) if row["kills"] else row["damage"]
 
     base = data.get("base")
     if not valid(base) or base.get("id") != 0:
         raise ValueError("原位缺少完整的战斗对照，暂不推荐调整")
     groups = {g["name"]: g for g in data["groups"]}
+    projected = result.get("basisHp",info["targetHp"]) != info["targetHp"]
+    verb = "达标" if projected else "击杀"
     rows, candidates = [], {}
     for src in info["rows"]:
         row = dict(src, recommended=False)
@@ -201,8 +216,11 @@ def _formation_summary(info, result):
             choices = [group[k] for k in ("fast", "best") if valid(group.get(k))]
             if not choices:
                 missing = data.get("review_counts", {}).get(name)
-                row.update(metric="未核实" if missing else "无候选",
-                           reason="未获得完整复测" if missing else "本次未找到可行的替代方案")
+                if name == "仅换位" and missing == 0:
+                    row.update(metric="无需换位", reason="这次没有找到能改变战斗结果的换位")
+                else:
+                    row.update(metric="未核实" if missing else "无候选",
+                               reason="未获得完整复测" if missing else "本次未找到可行的替代方案")
                 continue
             # Do not promote faster target kills that cost reference fights.
             safe = [r for r in choices if r["wins"] >= base["wins"] and output(r) >= output(base)]
@@ -211,12 +229,21 @@ def _formation_summary(info, result):
         if pick is base or (pick.get("stable") is True and pick["wins"] >= base["wins"]
                             and output(pick) > output(base)):
             candidates[row["index"]] = pick
+        if selected is not None:
+            selected[name] = pick
+        if "cached_curve" in pick:
+            row["curve"] = pick["cached_curve"]
         kills, seconds, dealt = pick["kills"], pick["seconds"], pick["damage"]
-        metric = f"击杀 {seconds:g} 秒" if kills else f"伤害 {dealt:g}"
-        parts = [f"击杀 {kills}/{samples} 场", f"场均伤害 {dealt:g}" if kills else "30 秒未击杀"]
+        metric = f"{verb} {seconds:g} 秒" if kills else f"伤害 {dealt:g}"
+        parts = [f"{verb} {kills}/{samples} 场", f"场均伤害 {dealt:g}" if kills else f"30 秒未{verb}"]
         if pick is not base:
+            if "profile_ms" in pick and kills == base["kills"] and kills:
+                gain = (base["profile_ms"] - pick["profile_ms"]) / 1000
+                if abs(gain) >= .01:
+                    row["gain"] = f"五档平均{'快' if gain > 0 else '慢'} {abs(gain):.2f} 秒"
+                    parts.insert(0, row["gain"])
             if kills != base["kills"]:
-                parts.append(f"击杀 {kills-base['kills']:+d} 场")
+                parts.append(f"{verb} {kills-base['kills']:+d} 场")
             elif kills and seconds != base["seconds"]:
                 diff = base["seconds"] - seconds
                 parts.append(f"比原位{'快' if diff > 0 else '慢'} {abs(diff):g} 秒")
@@ -234,10 +261,33 @@ def _formation_summary(info, result):
     leader = max(candidates, key=lambda i: output(candidates[i]))
     rows[leader-1]["recommended"] = True
     equipment = f" · {damage['items']} 件模拟装备" if damage.get("items") else ""
-    notes = [f"同日估血 {info['targetHp']}{equipment} · 无防御靶 · 仅比较输出"]
+    label = "参考血线" if projected else "同日估血" if info.get("autoHp") == info["targetHp"] else "自选靶血"
+    notes = [f"{label} {info['targetHp']}{equipment} · 无防御靶 · 仅比较输出"]
+    if "profile_ms" in base:
+        notes.insert(0, f"按 {info['targetHp']}～{2 * info['targetHp']} 血五档综合推荐")
     notes += [w for w in result.get("warnings") or [] if "本机野怪压力测试" not in w]
-    return dict(info, status="ready", rows=rows, samples=samples,
-                tested=result["tested"], message=" · ".join(notes)[:125])
+    return dict(info, status="ready", rows=rows, samples=samples, basisHp=result.get("basisHp", info["targetHp"]),
+                message=" · ".join(notes)[:125], **_counts(result))
+
+
+def _cache_formation(info, result):
+    """Keep only the displayed lineups and full seed traces in this process."""
+    selected = {}
+    report = _formation_summary(info, result, selected)
+    samples = report["samples"]
+    if not all(damage_timeline.validate(pick.get("timelines"), samples) for pick in selected.values()):
+        report["message"] = "延长模拟数据不完整，只显示原始成绩"
+        return report, None
+    groups = []
+    for row in report["rows"]:
+        pick = selected.get(row["name"])
+        if pick is None:
+            continue
+        row["curve"] = pick["cached_curve"] = damage_timeline.curve(pick["timelines"])
+        if row["index"] != 1:
+            groups.append(dict(name=row["name"], fast=pick, best=pick))
+    frozen = dict(result["comparison"], groups=groups)
+    return report, dict(result, comparison=frozen, basisHp=info["targetHp"])
 
 
 def _summary(info, result):
@@ -279,7 +329,7 @@ def _summary(info, result):
             row["reason"] = "有效复测未见胜局，风险高"
     warnings = result.get("warnings") or []
     return dict(info, status="ready", rows=rows, samples=result["samples"],
-                tested=result["tested"], message=" · ".join(warnings)[:125] or "模拟完成")
+                message=" · ".join(warnings)[:125] or "模拟完成", **_counts(result))
 
 
 class Bridge:
@@ -292,11 +342,13 @@ class Bridge:
         self.event = self.token = self.requested = self.stamp = None
         self.dragging = False
         self.expires = 0
+        self.cached = None
         self.info = self.output = _idle()
 
     def _cancel(self):
+        self.cached = None
         if self.task:
-            cancel, future = self.task
+            cancel, future, _, _ = self.task
             cancel.set()
             future.cancel()
             self.task = None
@@ -306,7 +358,7 @@ class Bridge:
         self.pool.shutdown(wait=True, cancel_futures=True)
         battle_engine.close_idle_worker()
 
-    def _run(self, state, event, cancel, refine, formation):
+    def _run(self, state, event, cancel, refine, target_hp, limit):
         def current():
             if cancel.is_set():
                 return False
@@ -315,8 +367,10 @@ class Bridge:
                 return _event(latest, check_board=False) == event
             except (OSError, ValueError, TypeError, KeyError, AttributeError):
                 return False
-        options = dict(limit=64, samples=64, seed=75613) if refine else simulation.DEFAULTS
-        return simulation.simulate(state, **options, formation_review=formation, current=current)
+        options = dict(limit=limit, samples=64, seed=75613) if refine else dict(simulation.DEFAULTS, limit=limit)
+        result = simulation.simulate(state, **options, formation_review=target_hp is not None,
+                                     target_hp=target_hp, current=current, timeline=target_hp is not None)
+        return dict(result, limit=result.get("limit", limit))
 
     def _observe(self):
         stamp = _read_frame_file(self.path.stat).st_mtime_ns
@@ -357,35 +411,68 @@ class Bridge:
             self.info = self.output = _idle()
         if self.info["status"] != "info":
             return self.output
+        request = "refresh " + self.info["key"]
+        formation = self.info["mode"] == "formation"
+        target = self.info["targetHp"] if formation else None
+        argument = command[len(request) + 1:] if command.startswith(request + " ") else ""
+        if formation and self.cached is not None and not self.task and argument:
+            match = re.fullmatch(r"([1-9][0-9]{2,5})(?: ([1-9][0-9]{0,9}))?", argument)
+            if match and int(match[1]) <= hero_hp.MAX_TARGET:
+                hp = int(match[1])
+                # Never open a worker here, even after 64 samples or a board change.
+                # Restore actual combat results when returning to the measured HP.
+                result = self.cached
+                if hp != result["basisHp"]:
+                    result = dict(result, comparison=damage_timeline.reproject(result["comparison"], hp),
+                                  damage=dict(result["damage"], hp=hp))
+                info = dict(self.info, targetHp=hp, rows=[dict(row, hp=hp) for row in self.info["rows"]])
+                self.output = _formation_summary(info, result)
+                if match[2]:
+                    self.output["targetRequest"] = int(match[2])
+                self.info = info
         if self.dragging:
-            return dict(self.output, stale=True, message="等待物品落位")
-        if command == "refresh " + self.info["key"] and not self.task:
-            refine = self.requested == self.token and self.output["status"] == "ready"
-            if refine and self.output["samples"] >= 64:
+            return dict(self.output, stale=True, status="running" if self.task else self.output["status"],
+                        message="等待物品落位")
+        limit = _LIMITS.get(argument)
+        if (command == request or limit is not None) and not self.task:
+            # Legacy requests increase search breadth on refinement. An explicit
+            # cap stays fixed, even when very few distinct boards were legal.
+            ready = self.output["status"] == "ready"
+            refine = (ready and self.requested == self.token
+                      and (limit is None or limit == self.output["limit"]))
+            if refine and self.output["samples"] >= 64 and self.output.get("basisHp") == target:
                 return dict(self.output, seq=self.state["seq"])
-            self.requested = self.token
+            if limit is None:
+                limit = 64 if refine else simulation.DEFAULTS["limit"]
             cancel = Event()
-            formation = self.info["mode"] == "formation"
-            self.task = cancel, self.pool.submit(self._run, self.state, self.event,
-                                                 cancel, refine, formation)
-            if not refine:
-                self.output = dict(self.info, status="running",
-                                   message="正在比较阵容和站位" if formation else "正在模拟当前野怪")
+            future = self.pool.submit(self._run, self.state, self.event, cancel, refine, target, limit)
+            # Commit the new board token only with a valid replacement. A failed
+            # retry after a sale must leave the old report visibly stale.
+            self.task = cancel, future, self.token, refine
+            if not ready:
+                self.output = dict(self.info, status="running", limit=limit)
         elif self.task and self.task[1].done():
-            _, future = self.task
+            _, future, token, _ = self.task
             self.task = None
             try:
-                self.output = _summary(self.info, future.result())
+                result = future.result()
+                if formation:
+                    self.output, self.cached = _cache_formation(self.info, result)
+                else:
+                    self.output = _summary(self.info, result)
+                self.requested = token
             except Exception as exc:
                 # Never put a traceback, file path or malformed engine response on the HUD.
                 reason = str(exc)[:90] if isinstance(exc, ValueError) else "模拟器暂不可用，请重试"
                 if self.output["status"] == "ready":
-                    self.output = dict(self.output, message="保留初测 · " + reason)
+                    self.output = dict(self.output, message="保留上次战报 · " + reason)
                 else:
                     self.output = dict(self.info, status="error", message=reason)
-        if self.task and self.output["status"] == "ready":
+        if self.task:
+            _, _, token, refine = self.task
             return dict(self.output, status="running", seq=self.state["seq"],
-                        stale=self.requested != self.token, message="每套复测 64 场")
+                        stale=(self.requested or token) != self.token,
+                        message="每套复测 64 场" if refine else "每套初测 16 场")
         return dict(self.output, seq=self.state["seq"],
                     stale=bool(self.requested and self.requested != self.token))
 
@@ -398,8 +485,8 @@ def serve(path, session):
             for line in sys.stdin:
                 if line.strip() == "stop":
                     break
-                if line.startswith("refresh ") and len(line) <= 270:
-                    commands.put(line.strip())
+                if line.startswith("refresh ") and len(line) <= 288:
+                    commands.put(line.rstrip("\r\n"))
         finally:
             commands.put("stop")  # EOF also covers an abnormal parent exit.
 
@@ -416,10 +503,13 @@ def serve(path, session):
             command = ""
             while command != "stop":
                 data = bridge.poll(command)
-                if data != previous or command:
+                # Snapshot heartbeats change seq only. Don't send all the graph
+                # points back through Unity when the displayed report is unchanged.
+                visible = dict(data, seq=0)
+                if visible != previous or command:
                     print(json.dumps(data, ensure_ascii=False, separators=(",", ":")),
                           file=stream, flush=True)
-                    previous = data
+                    previous = visible
                 try:
                     command = commands.get(timeout=.25)
                 except Empty:

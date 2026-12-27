@@ -15,6 +15,7 @@ sealed class Card
 {
     public string Id, Template, Type, Tier, Enchant;
     public int Slot;
+    public int? CurrentAmmo;
     public string[] Tags = [];
     public Dictionary<string,int> Overrides = new(), Observed = new(), Gains = new();
     public TCardBase Data;
@@ -47,6 +48,45 @@ sealed class Side
     public bool Monster;
     public Dictionary<string,int> Attrs = new();
     public Card[] Cards;
+    // Key by the actual candidate object. Prepare once before parallel trials.
+    private readonly Dictionary<Dictionary<string,int>,Dictionary<string,int>> benches = new();
+
+    internal void PrepareBenches(Dictionary<string,int>[] layouts, Dictionary<Card,CardInstance> inspected)
+    {
+        bool WasOnBoard(Card c) => layouts[0].ContainsKey(c.Id);
+        var items = Cards.Where(c => c.Type == "Item")
+            .OrderBy(WasOnBoard).ThenByDescending(c => WasOnBoard(c) ? (int)inspected[c].Size : 0)
+            .ThenBy(c => c.Slot).ToArray();
+        foreach (var layout in layouts)
+        {
+            var board = new Dictionary<string,int>();
+            benches[layout] = board;
+            int used = 0;
+            // Keep the original stash neighbours. Cards leaving the hand fill
+            // free spaces, largest first. Only compact a fragmented bench.
+            var stored = items.Where(c => !layout.ContainsKey(c.Id)).ToArray();
+            foreach (var c in stored)
+            {
+                int width = (int)inspected[c].Size;
+                int mask = (1 << width) - 1;
+                int slot = WasOnBoard(c) ? 0 : c.Slot;
+                while (slot + width <= 10 && (used & (mask << slot)) != 0) slot++;
+                if (slot + width > 10)
+                {
+                    int next = 0;
+                    foreach (var item in stored)
+                    {
+                        board[item.Id] = next;
+                        next += (int)inspected[item].Size;
+                    }
+                    break;
+                }
+                used |= mask << slot;
+                board[c.Id] = slot;
+            }
+        }
+    }
+
     public Combatant Build(bool mine, Dictionary<string,int> layout = null,
                            Dictionary<Card,CardInstance> inspect = null)
     {
@@ -61,13 +101,14 @@ sealed class Side
         foreach (var (k,v) in Attrs)
             if (k is not ("Health" or "HealthMax" or "HealthRegen") && Enum.TryParse<PA>(k, out var t))
                 p.Extra[t] = v;
+        var bench = layout == null ? null : benches.GetValueOrDefault(layout);
         foreach (var c in Cards.OrderBy(c => layout?.GetValueOrDefault(c.Id, c.Slot) ?? c.Slot))
         {
             bool stash = layout != null && c.Type == "Item" && !layout.ContainsKey(c.Id);
-            // Stash items are inspected to recover persistent gains. In combat
-            // only the current candidate's fielded items should participate.
-            if (stash && inspect == null) continue;
+            // The bench is the complement of this candidate, including cards
+            // just moved off the board. It can be queried without taking turns.
             int slot = layout?.GetValueOrDefault(c.Id, c.Slot) ?? c.Slot;
+            if (stash && inspect == null && (bench == null || !bench.TryGetValue(c.Id, out slot))) continue;
             var instance = c.Create(p, slot, stash, inspect != null);
             if (inspect != null) inspect[c] = instance;
         }
@@ -76,7 +117,8 @@ sealed class Side
 }
 
 sealed record Trial(int Win, int Ms, int Hp, int EnemyHp, int Shield, int Crits, int Storm,
-                    long Offense, long Defense, string[] Unsupported, string Error = null, int OpeningEnemyHp = 0);
+                    long Offense, long Defense, string[] Unsupported, string Error = null, int OpeningEnemyHp = 0,
+                    IReadOnlyList<long> Timeline = null);
 
 public sealed class Session
 {
@@ -98,6 +140,7 @@ public sealed class Session
         var sand = (JObject)mode["Sandstorm"];
         TierResolver.StandardPrices = (JObject)mode["StandardPrices"];
         rules = new CombatRules {
+            SummaryOnly = true,
             ResolvePostFightRewards = false, // Forecast this fight only. No post-win card transformations.
             MutualKnockoutGoesToPlayer = true,
             CritBaseBonusPercent = (int)mode["CritPercentMultiplier"] - 100,
@@ -115,7 +158,16 @@ public sealed class Session
         });
         var templates = new Dictionary<string, TCardBase>();
         RunContext.BaseRageEffect = null;
-        foreach (var pair in (JObject)obj["templates"])
+        var records = (JObject)obj["templates"];
+        // Include quests, enchantments and transformation pools. A target
+        // can read the stash even without a WorksFromStash tooltip. The
+        // latter also covers passives like Signet Ring that target the hero.
+        // Actual effect eligibility is checked by ActiveIn/WorksIn at runtime.
+        bool needsStash = records.Descendants().OfType<JProperty>().Any(p =>
+            (p.Name == "TargetSection" && p.Value.Type == JTokenType.String &&
+             ((string)p.Value).EndsWith("Stash", StringComparison.Ordinal))
+            || (p.Name == "WorksFromStash" && p.Value.Type == JTokenType.Boolean && (bool)p.Value));
+        foreach (var pair in records)
         {
             var data = pair.Value.ToObject<TCardBase>(serializer);
             if (data.Id.ToString() != pair.Key) throw new InvalidDataException("Template mismatch");
@@ -125,7 +177,7 @@ public sealed class Session
         Transforms.Install(obj, templates);
         foreach (var side in enemies.Append(player))
             foreach (var c in side.Cards) c.Data = templates[c.Template];
-        Solve();
+        Solve(needsStash);
     }
 
     private RunContext Context(Combatant p, Combatant e) =>
@@ -133,20 +185,30 @@ public sealed class Session
 
     // Only fit the original choice screen. Moving a card preserves its own permanent
     // modifiers while letting all neighbor and single-weapon auras change.
-    private void Solve()
+    private void Solve(bool needsStash)
     {
         var map = new Dictionary<Card, CardInstance>();
         var side = player.Build(true, layouts[0], map);
         var dummy = new Combatant {CombatantId = ECombatantId.Opponent, Health = 100, HealthMax = 100};
         var engine = new CombatEngine(Context(side, dummy), rules with {RunPhase = true}, 1);
         int targetHp = player.Hp;
+        void Inspect()
+        {
+            // Nudge re-syncs ammo from the capacity. Each pass must evaluate
+            // shop auras using the actual remaining rounds, including zero.
+            // Fight builds fresh instances and refills from their new layout.
+            foreach (var (spec, card) in map)
+                if (spec.CurrentAmmo is int rounds && card.HasAmmoAttribute)
+                    card.Ammo = rounds;
+            engine.FoldAurasForInspection();
+        }
         // Recover only unexplained persistent tags. A neighbour such as Piano
         // grants Friend while adjacent, including in the stash. Freezing this in
         // BaseTags would award an extra ally after Piano was moved or removed.
         if (map.Any(p => (p.Key.Tags ?? []).Any(tag =>
             Enum.TryParse<ECardTag>(tag, out var t) && !p.Value.BaseTags.Contains(t))))
         {
-            engine.FoldAurasForInspection();
+            Inspect();
             foreach (var (spec, card) in map)
             {
                 spec.Tags = (spec.Tags ?? []).Where(tag =>
@@ -160,14 +222,24 @@ public sealed class Session
         var previous = new Dictionary<(CardInstance, CA), (int Pass, int Seen, int Step)>();
         for (int pass = 0; pass < 24; pass++)
         {
-            engine.FoldAurasForInspection();
+            Inspect();
             bool changed = side.MoveBasesToward(targetHp, player.Attrs.GetValueOrDefault("HealthRegen"));
+            // Income is also a displayed total. Open for Business counts
+            // stored Properties, while Ring King Gauntlets adds income only
+            // on the board. Remove the original aura before trying other hands.
+            if (player.Attrs.TryGetValue("Income", out int income))
+            {
+                int own = income - side.AuraExtra.GetValueOrDefault(PA.Income);
+                changed |= side.Extra.GetValueOrDefault(PA.Income) != own;
+                side.Extra[PA.Income] = own;
+            }
             foreach (var (spec, c) in map)
             foreach (var (key, value) in spec.Observed)
             {
                 if (!Enum.TryParse<CA>(key, out var t) || key == "CooldownMax") continue;
-                int current = key == "SellPrice" ? c.BaseAttributes.GetValueOrDefault(t) + c.Deltas.GetValueOrDefault(t)
-                                                : c.GetAttributeValue(t) ?? 0;
+                // Visible sell price includes shop auras such as Trader. Combat-only
+                // multipliers are excluded by the inspection phase, like other stats.
+                int current = c.GetAttributeValue(t) ?? 0;
                 if (value == current || (key == "Multicast" && value <= 1 && current <= 1)) continue;
                 if (key == "CritChance" && value == 100 && current >= 100) continue;
                 int step = value-current;
@@ -186,60 +258,101 @@ public sealed class Session
                 changed = true;
             }
             if (!changed) break;
-            if (pass == 23) warnings.Add("原站位光环未完全收敛，属性为估算");
+            if (pass == 23)
+            {
+                // A contradictory display can oscillate under multipliers. The
+                // last guess is not evidence of a permanent buff. Keep only
+                // fields that settled and refresh dependent cooldowns.
+                foreach (var ((item, attr), change) in previous)
+                    if (change.Pass >= pass - 1) item.Deltas.Remove(attr);
+                Inspect();
+                warnings.Add("部分光环与牌面不符，已忽略无法确认的属性加成");
+            }
         }
         foreach (var (spec, c) in map)
         {
             if (spec.Observed.TryGetValue("CooldownMax", out int cooldown) && cooldown > 0)
             {
-                for (int i = 0; i < 24; i++)
+                // Invert the same flat-then-percent reduction as the engine.
+                // At the cap there may be no solution. Never add the residual
+                // again on every pass and carry that correction to a new slot.
+                if (Math.Abs(cooldown - CombatEngine.EffectiveCooldown(c, rules.FrameMs)) > 1)
                 {
-                    int diff = cooldown - CombatEngine.EffectiveCooldown(c, rules.FrameMs);
-                    if (Math.Abs(diff) <= 1) break;
-                    c.Nudge(CA.CooldownMax, diff);
-                    if (i == 23) warnings.Add(c.Name + " 冷却未完全收敛");
+                    int flat = c.GetAttributeValue(CA.FlatCooldownReduction) ?? 0;
+                    int pct = c.GetAttributeValue(CA.PercentCooldownReduction) ?? 0;
+                    double scale = (100 - Math.Min(100, pct)) / 100f;
+                    if (scale > 0 && c.PrintedCooldown is int printed && printed > 0)
+                    {
+                        int recovered = flat + (int)Math.Round(cooldown / scale);
+                        if (recovered >= CardInstance.MinCooldownMs &&
+                            Math.Abs(CardInstance.ReducedCooldown(recovered, flat, pct) - cooldown) <= 1)
+                            c.Nudge(CA.CooldownMax, recovered - printed);
+                    }
+                    if (Math.Abs(cooldown - CombatEngine.EffectiveCooldown(c, rules.FrameMs)) > 1)
+                        warnings.Add(c.Name + " 冷却与牌面不符，未计入永久修正");
                 }
             }
             spec.Gains = c.Deltas.Where(p => p.Value != 0).ToDictionary(p => p.Key.ToString(), p => p.Value);
         }
         player.Hp = side.HealthMax;
         player.Attrs["HealthRegen"] = side.Regen;
+        if (player.Attrs.ContainsKey("Income")) player.Attrs["Income"] = side.Extra[PA.Income];
+        if (needsStash) player.PrepareBenches(layouts, map);
     }
 
-    private Trial Fight(int layout, int enemy, int seed, bool benchmark)
+    private Trial Fight(int layout, int enemy, int seed, bool benchmark, bool timeline, long previewHp)
     {
+        Trial result = null;
         try
         {
             var p = player.Build(true, layouts[layout]);
             var e = enemies[enemy].Build(false);
             // A passive target measures board damage alone. Do not credit sandstorm kills.
             var policy = benchmark ? rules with {MaxCombatMs=30000, SandstormDamageStartMs=31000,
-                                                 SandstormWarningMs=31000} : rules;
+                                                 SandstormWarningMs=31000, TrainingTimeline=timeline} : rules;
             var combat = new CombatEngine(Context(p,e), policy, seed);
             var r = combat.Run();
-            return new Trial(r.Winner == "self" ? 1 : r.Winner == "draw" ? -1 : 0, r.ElapsedMs,
+            // Freeze all score fields before continuing. Only the timeline list
+            // remains live while queued damage plays out after a training kill.
+            result = new Trial(r.Winner == "self" ? 1 : r.Winner == "draw" ? -1 : 0, r.ElapsedMs,
                 p.Health, e.Health, p.Shield, r.PlayerCrits, r.ReachedSandstorm ? 1 : 0,
                 CombatEngine.Offense(r.PlayerOutput), CombatEngine.Defense(r.PlayerOutput),
-                r.Coverage.Unsupported_.Keys.ToArray(), OpeningEnemyHp: combat.OpeningOpponentHealth);
+                r.Coverage.Unsupported_.Keys.ToArray(), OpeningEnemyHp: combat.OpeningOpponentHealth,
+                Timeline: combat.DamageTimeline);
+            if (timeline)
+            {
+                combat.ContinueTrainingTimeline(previewHp);
+                // An unsupported effect after the kill invalidates the
+                // extension only. Keep the measured fight score intact.
+                if (r.Coverage.Unsupported_.Count != 0)
+                    return result with {Timeline=null};
+            }
+            return result;
         }
-        catch (Exception ex) { return new Trial(-2,0,0,0,0,0,0,0,0,[],ex.Message); }
+        catch (Exception ex)
+        {
+            if (result != null) return result with {Timeline=null};
+            return new Trial(-2,0,0,0,0,0,0,0,0,[],ex.Message);
+        }
     }
 
     private object Batch(JObject args)
     {
         int samples = (int)args["samples"], seed = (int)args["seed"];
         bool benchmark = (bool?)args["benchmark"] == true;
+        bool timeline = benchmark && (bool?)args["timeline"] == true;
+        long previewHp = timeline && args["previewHp"]?.Type == JTokenType.Integer ? (long)args["previewHp"] : 0;
         var pairs = args["pairs"].ToObject<int[][]>();
         var all = new Trial[checked(samples * pairs.Length)];
         Parallel.For(0, all.Length, new ParallelOptions {MaxDegreeOfParallelism = Math.Min(2, Environment.ProcessorCount)},
             i => {
                 var pair = pairs[i / samples];
                 all[i] = Fight(pair[0],pair[1],unchecked(seed + (i % samples) * 7919 + (benchmark ? 0 : pair[1] * 1000003)),
-                               benchmark);
+                               benchmark, timeline && !enemies[pair[1]].Monster, previewHp);
             });
         return pairs.Select((pair,i) => {
             var trials = all.AsSpan(i*samples,samples).ToArray();
-            return new {
+            var row = new {
                 layout = pair[0], enemy = pair[1],
                 opening_hp = trials.All(t => t.OpeningEnemyHp == trials[0].OpeningEnemyHp)
                     ? trials[0].OpeningEnemyHp : 0,
@@ -256,6 +369,10 @@ public sealed class Session
                 unsupported = trials.SelectMany(t => t.Unsupported).Distinct().Take(12).ToArray(),
                 errors = trials.Select(t => t.Error).Where(e => e != null).Distinct().Take(3).ToArray()
             };
+            if (!timeline || enemies[pair[1]].Monster) return (object)row;
+            var output = JObject.FromObject(row);
+            output["timelines"] = JArray.FromObject(trials.Select(t => t.Timeline));
+            return output;
         }).ToArray();
     }
 

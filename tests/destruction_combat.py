@@ -72,11 +72,12 @@ def check(game, app, worker=None):
                 raise AssertionError((mine, opponents[row["enemy"]], field, value, row))
 
     try:
-        # Ice Bomb disables itself at 4s. Lightning Rod deals 25 per freeze.
+        # Ice Bomb disables itself at 4s. Lightning Rod deals 25 per
+        # performed freeze, including a cast resisted by a Radiant target.
         # The two skills must restore the triggering item exactly twice / once.
         bomb = ("Ice Bomb", "Lightning Rod")
         for skill, hits in [((), 1), (("Master Mechanic",), 3), (("It Still Works",), 2)]:
-            expect(bomb + skill, [plain, immune], "offense", [25 * hits, 0])
+            expect(bomb + skill, [plain, immune, ()], "offense", [25 * hits, 25 * hits, 0])
         # Salvage Yard repairs every 6s. Five self-destructions in 30s, even
         # against a Radiant enemy. Each should generate 75 shield.
         yard = bomb + ("Salvage Yard",)
@@ -85,10 +86,10 @@ def check(game, app, worker=None):
         # Harpoon hit. A repair skill on the attacking side must not do so.
         expect(("Harpoon", "Salvage Yard", "Master Mechanic"),
                [plain, immune, two, repaired], "defense", [75, 0, 150, 150])
-        # Harpoon destroys the only target at 6s. Only the 4s freeze can land.
+        # Harpoon removes a plain target at 6s. Radiant survives all seven casts.
         expect(("Harpoon", "Snow Wisp", "Lightning Rod"),
-               [plain, immune, two, repaired], "offense", [25, 0, 50, 50])
-        expect(("Snow Wisp", "Lightning Rod"), [plain, immune], "offense", [175, 0],
+               [plain, immune, two, repaired], "offense", [25, 175, 50, 50])
+        expect(("Snow Wisp", "Lightning Rod"), [plain, immune], "offense", [175, 175],
                long_freeze=True)
         print("Destruction, repair ownership, last target, Radiant and repeated freeze passed")
     finally:

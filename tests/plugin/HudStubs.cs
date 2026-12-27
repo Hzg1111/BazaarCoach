@@ -23,6 +23,9 @@ namespace UnityEngine {
     public void SetAsLastSibling(){SetParent(parent,false);}
  }
  public class RectTransform:Transform {public Vector2 anchorMin,anchorMax,pivot,anchoredPosition,sizeDelta;public Rect rect=>new Rect{xMax=sizeDelta.x,yMax=sizeDelta.y};}
+ public static class RectTransformUtility {
+    public static bool ScreenPointToLocalPointInRectangle(RectTransform r,Vector2 pos,object camera,out Vector2 p) {p=pos;return true;}
+ }
  public struct Vector2 {
     public float x,y; public Vector2(float a,float b){x=a;y=b;}
     public float sqrMagnitude=>x*x+y*y;
@@ -65,11 +68,21 @@ namespace UnityEngine {
  public class TextGenerator {public float GetPreferredWidth(string value,TextGenerationSettings s)=>value.Sum(c=>c==' '?0.31f:c<128?.57f:1f)*s.fontSize;}
 }
 namespace UnityEngine.EventSystems {
- public class PointerEventData { public enum InputButton{Left,Right};public InputButton button;public bool dragging;public Vector2 delta; }
+ public class PointerEventData { public enum InputButton{Left,Right};public InputButton button;public bool dragging;public Vector2 delta,position;public object pressEventCamera; }
  public interface IPointerClickHandler{} public interface IPointerEnterHandler{}public interface IPointerExitHandler{}public interface IPointerDownHandler{} public interface IPointerUpHandler{}public interface IDragHandler{}
 }
 namespace UnityEngine.UI {
- public class VertexHelper {public int currentVertCount=>0; public void Clear(){} public void AddVert(Vector3 p,Color32 c,Vector2 uv){} public void AddTriangle(int a,int b,int c){}}
+ public class VertexHelper {
+    public int currentVertCount;
+    public void Clear(){currentVertCount=0;}
+    public void AddVert(Vector3 p,Color32 c,Vector2 uv){
+        if(float.IsNaN(p.x+p.y) || float.IsInfinity(p.x+p.y)) throw new Exception("Nonfinite vertex");
+        currentVertCount++;
+    }
+    public void AddTriangle(int a,int b,int c){
+        if(a<0 || b<0 || c<0 || Math.Max(a,Math.Max(b,c))>=currentVertCount) throw new Exception("Invalid vertex");
+    }
+ }
  public class MaskableGraphic:Component { public RectTransform rectTransform=>gameObject.transform; public Color color;public bool raycastTarget; public void SetVerticesDirty(){} protected virtual void OnPopulateMesh(VertexHelper v){} protected virtual void OnDisable(){} }
  public class GraphicRaycaster:Component {}
  public class Text:MaskableGraphic {

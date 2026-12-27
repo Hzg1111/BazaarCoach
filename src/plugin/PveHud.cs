@@ -138,7 +138,7 @@ internal sealed class PveHud
     private readonly RectTransform root;
     private readonly Canvas canvas;
     private readonly Action toggle, refresh;
-    private readonly Action<int> select;
+    private readonly Action<int> select, adjustTarget;
     private readonly string shortcut;
     private readonly CoachFace dock;
     private readonly BppDock dockAdapter = new BppDock();
@@ -152,12 +152,24 @@ internal sealed class PveHud
     private Vector2 position;
     private GameObject content, empty;
     private Text title, nameHeading, hpHeading, leftHeading, rightHeading;
+    private CoachFace targetMinus, targetReset, targetPlus;
+    private Text targetLabel;
     private Text scaleText, minus, plus, detailText;
     private CoachFace details;
+    private CoachFace graphToggle, graphFrame;
+    private DamageChart graph;
+    private Text graphButton, graphTime, graphHigh, graphTarget;
+    private readonly Text[] graphValues=new Text[3];
+    private static readonly string[] shortNames={"原位","换位","换阵"};
+    private bool graphHidden;
     private bool expanded;
     private int percent;
     private PveView lastView;
-    private readonly Action<int> savePercent;
+    private readonly Action<int> savePercent, saveLimit;
+    private CoachFace tierButton, tierOverlay, tierPanel;
+    private Text tierLabel;
+    private readonly CoachFace[] tierOptions=new CoachFace[PveView.Limits.Length];
+    private readonly Text[] tierNames=new Text[PveView.Limits.Length];
     private RectTransform reader, navigation;
     private Text pageNumber;
     private CoachFace previous, next;
@@ -209,10 +221,13 @@ internal sealed class PveHud
         return t;
     }
 
-    internal PveHud(Action toggle, Action refresh, Action<int> select, string shortcut, int percent, Action<int> savePercent)
+    internal PveHud(Action toggle, Action refresh, Action<int> select, string shortcut, int percent,
+                    Action<int> savePercent, Action<int> adjustTarget = null, Action<int> saveLimit = null)
     {
         this.percent=ReportSize.Normalize(percent);
         this.savePercent=savePercent;
+        this.adjustTarget=adjustTarget;
+        this.saveLimit=saveLimit;
         this.shortcut=shortcut;
         this.toggle=toggle; this.refresh=refresh; this.select=select;
         root = Node(null,"Coach • PvE",0,0,W,H);
@@ -256,7 +271,7 @@ internal sealed class PveHud
     // hierarchy inactive until a real opening, including the early-hotkey case.
     private int stage;
     private PveView pendingOpen;
-    internal bool Prepared { get { return stage>=15; } }
+    internal bool Prepared { get { return stage>=20; } }
     internal int Stage { get { return stage; } }
 
     internal void PrepareStep()
@@ -283,6 +298,11 @@ internal sealed class PveHud
                 break;
             case 13: BuildUpdateTab(); break;
             case 14: BuildUpdatePage(); break;
+            case 15: BuildGraph(); break;
+            case 16: BuildGraphScale(); break;
+            case 17: BuildTierMenu(); break;
+            case 18: for(int i=0;i<3;i++) BuildTierOption(i); break;
+            case 19: for(int i=3;i<tierOptions.Length;i++) BuildTierOption(i); break;
             default: return;
         }
         ++stage;
@@ -409,6 +429,8 @@ internal sealed class PveHud
         }
         content.SetActive(false);
         empty.SetActive(false);
+        tierButton.gameObject.SetActive(false);
+        tierOverlay.gameObject.SetActive(false);
         hint.gameObject.SetActive(false);
         action.gameObject.SetActive(false);
         title.text="插件更新";
@@ -424,6 +446,12 @@ internal sealed class PveHud
         content=Node(window,"战报",0,0,W,H).gameObject;
         var p=content.transform;
         nameHeading=Label(p,"野怪",16,41,140,25,13,Soft);
+        targetMinus=Face(p,"降低靶血",10,41,26,23,Button,Line,6,delegate {adjustTarget?.Invoke(-1);});
+        targetReset=Face(p,"恢复同日估血",39,41,85,23,Button,Line,6,delegate {adjustTarget?.Invoke(0);});
+        targetPlus=Face(p,"提高靶血",127,41,26,23,Button,Line,6,delegate {adjustTarget?.Invoke(1);});
+        Label(targetMinus.transform,"−",0,0,26,23,17,Soft,TextAnchor.MiddleCenter);
+        targetLabel=Label(targetReset.transform,"",0,0,85,23,13,Gold,TextAnchor.MiddleCenter);
+        Label(targetPlus.transform,"+",0,0,26,23,17,Soft,TextAnchor.MiddleCenter);
         hpHeading=Label(p,"开战生命",156,41,56,25,13,Soft,TextAnchor.MiddleRight);
         leftHeading=Label(p,"原位",215,41,65,25,13,Soft,TextAnchor.MiddleRight);
         rightHeading=Label(p,"调整后",284,41,66,25,13,Soft,TextAnchor.MiddleRight);
@@ -453,10 +481,113 @@ internal sealed class PveHud
             Paint(lastView);
         });
         detailText=Label(details.transform,"详情",0,0,62,26,14,Gold,TextAnchor.MiddleCenter);
-        hint=Label(window,"",14,0,210,32,13,Soft);
+        hint=Label(window,"",115,0,114,34,13,Soft,TextAnchor.MiddleCenter,false,true);
         action=Face(window,"按需模拟",230,0,128,32,C(0x8C6124),Gold,8,refresh);
         action.Hover=C(0xAA7629);
         actionLabel=Label(action.transform,"",0,0,128,32,15,Body,TextAnchor.MiddleCenter,true);
+    }
+
+    // A popover keeps the compact report's footprint unchanged. Build it
+    // last, across three warm-up steps, so it sits above the graph and rows.
+    private void BuildTierMenu()
+    {
+        tierButton=Face(window,"模拟档位",10,0,105,32,Button,Border,8,delegate {
+            if(lastView==null || lastView.Busy || lastView.Adjusting || !lastView.IsPage) return;
+            tierOverlay.gameObject.SetActive(true);
+        });
+        tierLabel=Label(tierButton.transform,"",0,0,105,32,14,Light,TextAnchor.MiddleCenter,true);
+        tierOverlay=Face(window,"关闭档位选择",0,0,W,H,new Color32(0,0,0,62),default(Color32),12,
+            delegate {tierOverlay.gameObject.SetActive(false);});
+        tierOverlay.Hover=new Color32(0,0,0,62);
+        tierOverlay.gameObject.SetActive(false);
+        tierPanel=Face(tierOverlay.transform,"选择模拟档位",10,0,189,174,Panel,Border,9);
+        Label(tierPanel.transform,"模拟档位",13,3,77,25,13,Gold);
+        Label(tierPanel.transform,"候选上限",92,3,83,25,13,Soft,TextAnchor.MiddleRight);
+    }
+
+    private void BuildTierOption(int i)
+    {
+        var option=tierOptions[i]=Face(tierPanel.transform,"档位 "+PveView.Limits[i],6,28+28*i,
+            177,26,Button,Line,6,delegate {
+                tierOverlay.gameObject.SetActive(false);
+                if(lastView==null || lastView.Busy || lastView.Adjusting || !lastView.IsPage) return;
+                int next=PveView.Limits[i];
+                if(lastView.Limit==next) return;
+                lastView.Limit=next;
+                saveLimit?.Invoke(next);
+                Paint(lastView);
+            });
+        tierNames[i]=Label(option.transform,"",8,0,79,26,14,Body,TextAnchor.MiddleLeft,true);
+        Label(option.transform,PveView.Limits[i]+" 套",84,0,84,26,14,Body,TextAnchor.MiddleRight);
+    }
+
+    private void PaintTier(PveView v, int footer)
+    {
+        tierButton.gameObject.SetActive(v.IsPage);
+        if(!v.IsPage || v.Busy || v.Adjusting) tierOverlay.gameObject.SetActive(false);
+        if(!v.IsPage) return;
+        tierButton.raycastTarget=!v.Busy && !v.Adjusting;
+        tierButton.rectTransform.anchoredPosition=new Vector2(10,-footer);
+        tierOverlay.rectTransform.sizeDelta=window.sizeDelta;
+        tierPanel.rectTransform.anchoredPosition=new Vector2(10,-Math.Max(2,footer-180));
+        for(int i=0;i<tierOptions.Length;i++)
+        {
+            bool active=PveView.Limits[i]==v.Limit;
+            tierOptions[i].color=active?Selected:Button;
+            tierNames[i].text=(active?"◆  ":"     ")+PveView.TierNames[i];
+            tierNames[i].color=active?Light:Soft;
+            if(active) tierLabel.text=PveView.TierNames[i]+" "+v.Limit+"  ▲";
+        }
+        tierLabel.color=tierButton.raycastTarget?Light:Quiet;
+    }
+
+    private void BuildGraph()
+    {
+        var p=content.transform;
+        graphToggle=Face(p,"切换伤害曲线",226,182,64,26,Button,Line,6,delegate {
+            graphHidden=!graphHidden;
+            if(lastView!=null) Paint(lastView);
+        });
+        graphButton=Label(graphToggle.transform,"伤害图",0,0,64,26,14,Gold,TextAnchor.MiddleCenter);
+        graphFrame=Face(p,"平均累计伤害",10,0,348,132,Base,Line,8);
+        var root=graphFrame.transform;
+        graphTime=Label(root,"30 秒",4,2,58,23,13,Soft,TextAnchor.MiddleCenter);
+        for(int i=0;i<3;i++)
+            graphValues[i]=Label(root,"",62+94*i,2,93,23,13,DamageChart.Ink[i],TextAnchor.MiddleCenter,true);
+        graph=Node(root,"按住拖动查看累计伤害",50,33,280,76).gameObject.AddComponent<DamageChart>();
+        graph.raycastTarget=true;
+        graph.Readout=ShowDamage;
+    }
+    private void BuildGraphScale()
+    {
+        var p=graphFrame.transform;
+        graphHigh=Label(p,"",2,23,44,18,13,Quiet,TextAnchor.MiddleRight);
+        graphTarget=Label(p,"",2,0,44,18,13,DamageChart.Threshold,TextAnchor.MiddleRight);
+        for(int i=0;i<=6;i++)
+            Label(p,(i*5)+(i==6?"s":""),33+280*i/6f,111,34,18,13,Quiet,TextAnchor.MiddleCenter);
+    }
+    private static string Amount(long n)
+    {
+        if(n>=1000000) return (n/1000000.0).ToString("0.#")+"M";
+        return n>=10000?(n/1000.0).ToString("0.#")+"k":n.ToString();
+    }
+    private void ShowDamage(int point)
+    {
+        graphTime.text=(point*.25f).ToString("0.##")+" 秒";
+        for(int i=0;i<3;i++)
+        {
+            var curve=lastView?.Rows[i]?.Curve;
+            graphValues[i].text=shortNames[i]+" "+(curve==null?"—":Amount(curve[point]));
+        }
+    }
+    private int PaintGraph(PveView v,int footer)
+    {
+        graphFrame.rectTransform.anchoredPosition=new Vector2(10,-footer);
+        graph.Bind(v);
+        graphTarget.text=Amount(v.DisplayHp);
+        graphTarget.rectTransform.anchoredPosition=new Vector2(2,-(100-76*graph.TargetFraction));
+        graphHigh.text=Amount((long)graph.Ceiling);
+        return footer+137;
     }
 
     private void BuildReader()
@@ -564,6 +695,7 @@ internal sealed class PveHud
     internal void Hide()
     {
         pendingOpen=null;
+        if(tierOverlay!=null) tierOverlay.gameObject.SetActive(false);
         if(updatePage!=null && updatePage.activeSelf) updatePage.SetActive(false);
         if(window!=null && window.gameObject.activeSelf) window.gameObject.SetActive(false);
     }
@@ -610,7 +742,7 @@ internal sealed class PveHud
             hp[i].text=measured?r.Kills+"/"+r.Samples:"—";
             current[i].text=measured?r.DamageLabel:"—";
             current[i].color=best?Light:measured?Body:Quiet;
-            recommended[i].text=measured?r.KillTime:"—";
+            recommended[i].text=measured?(lastView.Projection && r.Kills==0?"未达标":r.KillTime):"—";
             recommended[i].color=best?Green:measured && r.Kills==0?Orange:Soft;
             share=measured?Mathf.Clamp01((float)r.Kills/r.Samples):0;
             bars[i].color=best?Green:Gold;
@@ -641,12 +773,24 @@ internal sealed class PveHud
         string text="";
         if(v.IsFormation)
         {
+            if(v.Adjusting)
+            {
+                advice.text=r.Name+"   从左端格 0 起";
+                return Append(r.Moves,r.Board);
+            }
             bool valid=r.Damage>=0 && r.Samples>0;
             advice.text=valid?r.Name+(r.Recommended?" · 推荐":" · 仅对照")+"   从左端格 0 起":r.Name+" · "+r.Metric;
+            if(valid && r.Recommended && !expanded && !v.Projection && !String.IsNullOrEmpty(r.Gain))
+                advice.text=r.Name+" · "+r.Gain;
             if(valid) text=Append(r.Moves,r.Board);
             if(expanded || !valid || (!r.Recommended && (r.Reason.Contains("提升不够稳定") ||
                 r.Reason.Contains("参考野怪胜场下降")))) text=Append(text,r.Reason);
-            if(expanded) text=Append(text,"最多 30 秒，伤害含溢出，用时只计击杀场次。");
+            if(expanded && v.HasCurve)
+            {
+                text=Append(text,"按住曲线拖动查看平均累计伤害。击杀后训练靶保留 1 血，延长到 30 秒。");
+                text=Append(text,"点 − / + 移动血线，点数字恢复同日估血。血量联动请按新血量复测。");
+            }
+            if(expanded) text=Append(text,v.Projection?"用时只计达到血线的场次。":"表中伤害含溢出，用时只计击杀场次。");
             if(expanded || !v.Message.EndsWith("无防御靶 · 仅比较输出",StringComparison.Ordinal))
                 text=Append(text,v.Message);
         }
@@ -680,7 +824,7 @@ internal sealed class PveHud
             if(pendingOpen!=null) pendingOpen=v;
             return;
         }
-        if(lastView!=v) expanded=false;
+        if(lastView!=v) {expanded=false; tierOverlay.gameObject.SetActive(false);}
         lastView=v;
         if(updatePage.activeSelf) return;
         tabLabel.text="更新";
@@ -702,8 +846,21 @@ internal sealed class PveHud
         }
         else
         {
-            nameHeading.text=formation?(v.TargetHp>0?"方案 · 靶血 "+v.TargetHp:"站位方案"):"野怪";
-            hpHeading.text=formation?"击杀":"开战生命";
+            bool adjustable=formation && v.TargetHp>0 && ready && v.HasCurve;
+            nameHeading.gameObject.SetActive(!adjustable);
+            nameHeading.text=formation?"站位方案":"野怪";
+            targetMinus.gameObject.SetActive(adjustable);
+            targetReset.gameObject.SetActive(adjustable);
+            targetPlus.gameObject.SetActive(adjustable);
+            if(adjustable)
+            {
+                targetLabel.text=(v.DisplayHp==v.AutoHp?"估血 ":"血线 ")+v.DisplayHp;
+                targetLabel.color=v.Busy?Soft:v.DisplayHp==v.AutoHp?Gold:Light;
+                targetMinus.raycastTarget=!v.Busy && v.DisplayHp>100;
+                targetPlus.raycastTarget=!v.Busy && v.DisplayHp<100000;
+                targetReset.raycastTarget=!v.Busy && v.DisplayHp!=v.AutoHp;
+            }
+            hpHeading.text=formation?(v.Projection?"达标":"击杀"):"开战生命";
             leftHeading.text=formation?"伤害":"原位";
             rightHeading.text=formation?"用时":"调整后";
             int y=66;
@@ -712,28 +869,41 @@ internal sealed class PveHud
                 var r=v.Rows[i];
                 faces[i].gameObject.SetActive(r!=null);
                 if(r==null) continue;
-                PaintRow(i,y,r,formation,ready,v.Selected==i,v.Busy);
+                PaintRow(i,y,r,formation,ready && !v.Adjusting,v.Selected==i,v.Busy);
+                if(adjustable && r.Curve!=null) indices[i].color=DamageChart.Ink[i];
                 y+=38;
             }
             y+=2;
             details.gameObject.SetActive(ready);
+            graphToggle.gameObject.SetActive(adjustable);
+            graphToggle.rectTransform.anchoredPosition=new Vector2(226,-y);
+            graphButton.text="伤害图";
+            graphToggle.color=graphHidden?Button:Selected;
+            graphButton.color=graphHidden?Soft:Light;
+            graphFrame.gameObject.SetActive(adjustable && !graphHidden);
             details.rectTransform.anchoredPosition=new Vector2(296,-y);
             detailText.text=expanded?"精简":"详情";
             advice.rectTransform.anchoredPosition=new Vector2(15,-y);
+            advice.rectTransform.sizeDelta=new Vector2(adjustable?206:276,26);
             footer=y+32;
             string lines=Description(v,ready);
+            if(adjustable && !graphHidden) footer=PaintGraph(v,footer);
             if(!String.IsNullOrEmpty(lines)) footer+=ReadBoard(lines,footer)+6;
             else if(reader!=null) reader.gameObject.SetActive(false);
         }
         window.sizeDelta=new Vector2(W,footer+42);
+        PaintTier(v,footer);
         hint.text=v.SampleLabel;
-        hint.color=v.Stale?Orange:v.Busy?Blue:Soft;
-        hint.rectTransform.anchoredPosition=new Vector2(14,-footer);
+        hint.color=v.Stale?Orange:v.Busy?Blue:v.ChangedTier?Gold:Soft;
+        hint.rectTransform.anchoredPosition=new Vector2(115,-footer+1);
         action.rectTransform.anchoredPosition=new Vector2(230,-footer);
-        action.color=v.Busy?Button:C(0x8C6124);
-        actionLabel.text=v.Busy ? (v.Samples>0?"复测中…":page?"模拟中…":"读取中…") :
+        action.raycastTarget=!v.Adjusting && !v.Busy;
+        action.color=v.Busy || v.Adjusting?Button:C(0x8C6124);
+        actionLabel.text=v.Busy ? (v.Samples>0 && !v.ChangedTier?"复测中…":page?"模拟中…":"读取中…") :
             v.Status=="error" ? "重试" : !page ? "知道了" :
             v.Status!="ready" ? (formation?"比较站位":"模拟胜率") : v.Stale ? "重新模拟" :
+            v.ChangedTier ? "按此档模拟" :
+            v.Projection ? "按新血量复测" :
             v.CanFold ? "收起战报" : "复测 64 场";
         Place();
     }
