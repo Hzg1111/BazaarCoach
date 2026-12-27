@@ -116,6 +116,18 @@ def copy(path, dest):
     shutil.copyfile(path, dest)
 
 
+def publish(path, dist):
+    # A Windows rename preserves the private build directory's ACL. Create
+    # the file in dist so it inherits the same access as the release folder.
+    with tempfile.NamedTemporaryFile(dir=dist, prefix=".publish-", delete=False) as staged:
+        pending = Path(staged.name)
+    try:
+        shutil.copyfile(path, pending)
+        pending.replace(dist / path.name)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
 def stage(game, cache, tmp):
     stage_dir = tmp / "stage"
     app = stage_dir / APP
@@ -202,7 +214,7 @@ def main():
             outputs.append(sums)
         for path in outputs:
             print(path.name, path.stat().st_size, digest(path), flush=True)
-            path.replace(dist / path.name)
+            publish(path, dist)
         # Source-only mode must not be used for publishing a new release.
         if args.source_only and (dist / "SHA256SUMS.txt").exists():
             print("Source-only build. Rebuild both archives before publishing new checksums.")
