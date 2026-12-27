@@ -168,24 +168,31 @@ public static class WriterTests
         finally { writer.Stop(TimeoutMs); }
     }
 
-    static StreamReader Open(string file, bool replacing = false)
+    static T WithFileAccess<T>(Func<T> action, bool replacing = false)
     {
-        // Match the bridge's two brief retries during Windows ReplaceFile.
-        // Previous committed snapshots must always exist. Validate the entire
-        // JSON and its payload on every successful open.
+        // The hosted Windows runner can hold a temporary file longer than
+        // one reader poll. Retry sharing violations only, never a failed
+        // integrity check. A missing committed file is still an error.
+        var wait = Stopwatch.StartNew();
         for (int i = 0; ; i++)
         {
             try
             {
-                return new StreamReader(new FileStream(file, FileMode.Open, FileAccess.Read,
-                                                       FileShare.ReadWrite | FileShare.Delete));
+                return action();
             }
-            catch (IOException ex) when (i < 2 && ((ex.HResult & 0xffff) == 32 ||
-                   (ex.HResult & 0xffff) == 33 || (replacing && ex is FileNotFoundException)))
+            catch (IOException ex) when (wait.ElapsedMilliseconds < 250 &&
+                   ((ex.HResult & 0xffff) == 32 || (ex.HResult & 0xffff) == 33 ||
+                    (i < 2 && replacing && ex is FileNotFoundException)))
             {
-                Thread.Sleep(2);
+                Thread.Sleep(i < 2 ? 2 : 10);
             }
         }
+    }
+
+    static StreamReader Open(string file, bool replacing = false)
+    {
+        return WithFileAccess(() => new StreamReader(new FileStream(
+            file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)), replacing);
     }
 
     static int Read(StreamReader reader)
@@ -240,7 +247,7 @@ public static class WriterTests
         finally
         {
             writer.Stop(TimeoutMs);
-            File.Delete(file);
+            WithFileAccess(() => { File.Delete(file); return true; });
             if (Directory.Exists(dir)) Directory.Delete(dir, false);
         }
     }
