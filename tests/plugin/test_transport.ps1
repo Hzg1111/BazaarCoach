@@ -48,6 +48,8 @@ for line in sys.stdin:
                 reportId=2, showMessage=True, rows=[dict(index=1, reasonCode='uncertain')])
     if command.startswith('refresh 事件42 limit='):
         publish('ready', key='事件42', limit=int(command.split('=')[1]))
+    if command == 'refresh 事件42 review=7:3':
+        publish('ready', key='事件42', reportId=8, focus=3)
     if command == 'refresh slow':
         publish('running')
         time.sleep(.7)

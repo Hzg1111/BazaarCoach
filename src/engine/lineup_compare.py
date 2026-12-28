@@ -186,9 +186,18 @@ def _same_fight(base, other, refs, others):
             and all(equal(a, b) for a, b in zip(refs, others)))
 
 
+def include_copies(selected, peers):
+    # Compare all same-slot variants of the shortlist on the same fresh seeds.
+    keep = dict.fromkeys(selected)
+    if peers:
+        for i in list(keep):
+            keep.update(dict.fromkeys(peers.get(i, ())))
+    return list(keep)
+
+
 def compare(run, names, enemies, samples, probe, seed, preview,
             weapon_counts, review_boards, source_names, *, timeline=False, profile_hp=None, families=None,
-            packet=None, bound=None, probe_seed=None):
+            packet=None, bound=None, probe_seed=None, peers=None, seeking=False):
     """Shortlist for both damage and survival, using only owned equipment."""
     count = len(names)
     target = len(enemies)
@@ -232,7 +241,8 @@ def compare(run, names, enemies, samples, probe, seed, preview,
     def rank(i):
         # Weapon routes use sets. Break exact ties independently of how many
         # slower candidates were eliminated before this comparison.
-        return (field[i][0] > field.get(0, (0,))[0], speed_key(trials[i]), field[i], i)
+        first = seeking and trials[i]["outcomes"].count("W") < batch["samples"]
+        return (first, field[i][0] > field.get(0, (0,))[0], speed_key(trials[i]), field[i], i)
 
     selected = {0}
     for group in formations:
@@ -257,6 +267,7 @@ def compare(run, names, enemies, samples, probe, seed, preview,
         if ids and not ids.intersection(selected):
             selected.add(min(ids, key=rank))
 
+    selected.update(i for i in include_copies(sorted(selected), peers) if i in field)
     validation_seed = seed + 1013904223
     batch = dict(pairs=[[i,target] for i in sorted(selected)], samples=samples,
                  seed=validation_seed, benchmark=True)
@@ -311,7 +322,8 @@ def compare(run, names, enemies, samples, probe, seed, preview,
         floor = measured.get(0, {}).get("wins", 0)
         safe = [i for i in choices if measured[i]["wins"] >= floor]
         stable = [i for i in safe if measured[i]["stable"]]
-        fast = min(stable or safe or choices, key=lambda i:speed_key(speed[i]))
+        perfect = [i for i in choices if measured[i]["kills"] == samples] if seeking else []
+        fast = min(perfect or stable or safe or choices, key=lambda i:speed_key(speed[i]))
         best = min(choices, key=lambda i:(-measured[i]["wins"], speed_key(speed[i])))
         comparisons.append(dict(name=group["name"], fast=measured[fast], best=measured[best]))
     comparison = dict(base=measured.get(0), groups=comparisons, samples=samples, n=target*samples,

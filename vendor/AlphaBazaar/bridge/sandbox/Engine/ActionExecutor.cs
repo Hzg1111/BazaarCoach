@@ -586,7 +586,7 @@ public static partial class ActionExecutor
                         foreach (var tag in donor.BaseTags) Tag(target, tag);
                         foreach (var tag in donor.BaseHiddenTags)
                         {
-                            target.CombatHiddenTags.Add(tag);
+                            if (target.CombatHiddenTags.Add(tag)) target.MarkBoardChanged();
                             target.HiddenTags.Add(tag);
                         }
                     }
@@ -861,6 +861,7 @@ public static partial class ActionExecutor
             return;
         }
         var before = card.GetAttributeValue(type) ?? 0;
+        if (type == ECardAttributeType.Tiny) engine.AuraSizeChanged();
         card.CombatGains[type] = card.CombatGains.GetValueOrDefault(type) + delta;
         // CombatGains is an additive layer, including CooldownMax before reduction.
         // Revert the stored delta, not an aura/reduced view of that layer.
@@ -910,7 +911,7 @@ public static partial class ActionExecutor
     /// <summary>Grants a tag that has to survive the per-frame aura rebuild.</summary>
     private static void Tag(CardInstance card, ECardTag tag)
     {
-        card.CombatTags.Add(tag);
+        if (card.CombatTags.Add(tag)) card.MarkBoardChanged();
         card.Tags.Add(tag);
     }
 

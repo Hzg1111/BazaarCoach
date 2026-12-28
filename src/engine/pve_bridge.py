@@ -1,6 +1,7 @@
 """Manual PvE and owned-board reports for the in-game panel, over private stdio pipes.
 
-The parent requests a simulation with "refresh <key> [limit=N]". A numeric
+The parent requests a simulation with "refresh <key> [limit=N]" or a targeted
+review with "refresh <key> review=<report id>:<row index>". A numeric
 argument instead moves the HP threshold on the cached report. Quit with
 "stop". There is no command path back to the game, model or network.
 """
@@ -27,6 +28,7 @@ from card_stats import _record
 import placements
 from reference_probe import ReferenceCache
 import simulation
+import review_trials
 
 
 _LIMITS = {f"limit={n}": n for n in (24, 64, 128, 256, 512)}
@@ -269,12 +271,15 @@ def _formation_summary(info, result, selected=None):
             # Do not promote faster target kills that cost reference fights.
             safe = [r for r in choices if r["wins"] >= base["wins"] and output(r) >= output(base)]
             stable = [r for r in safe if r.get("stable") is True]
-            pick = max(stable or safe or choices, key=lambda r: (output(r), r["wins"]))
+            perfect = [r for r in choices if r["kills"] == samples] if result.get("_seeking") else []
+            pick = max(perfect or stable or safe or choices, key=lambda r: (output(r), r["wins"]))
         if pick is base or (pick.get("stable") is True and pick["wins"] >= base["wins"]
                             and output(pick) > output(base)):
             candidates[row["index"]] = pick
         if selected is not None:
             selected[name] = pick
+        if "_boards" in result:
+            row["_layoutId"] = pick["id"]
         if "cached_curve" in pick:
             row["curve"] = pick["cached_curve"]
         kills, seconds, dealt = pick["kills"], pick["seconds"], pick["damage"]
@@ -378,6 +383,8 @@ def _summary(info, result):
             row["reason"] = "推荐结果未核实，暂不建议调整"
         else:
             row["layout"] = _layout(result, chosen)
+            if "_boards" in result:
+                row.update(_layoutId=chosen["id"], bestWins=chosen["wins"])
             if chosen["id"]:
                 row.update(best=chosen["win_pct"], board=chosen["board"])
             elif not any(r.get("wins") for r in results.values() if _usable(r)):
@@ -394,6 +401,8 @@ class Bridge:
         self.session = session
         self.wake = wake
         self.report_id = 0
+        self.reviews = review_trials.Reviews()
+        self.review = None
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.task = None
         self.projecting = None
@@ -406,6 +415,8 @@ class Bridge:
         self.info = self.output = _idle()
 
     def _cancel(self):
+        self.reviews = review_trials.Reviews()
+        self.review = None
         self.cached = None
         self.references = None
         self.projections.clear()
@@ -445,6 +456,7 @@ class Bridge:
         info = dict(self.info, targetHp=hp, rows=[dict(row, hp=hp) for row in self.info["rows"]])
         result = dict(self.cached, comparison=comparison, damage=dict(self.cached["damage"], hp=hp))
         report = _formation_summary(info, result)
+        self.reviews.bind(report, result.get("_boards"))
         report["reportId"] = self.report_id
         if serial:
             report["targetRequest"] = serial
@@ -471,20 +483,28 @@ class Bridge:
         self.pool.shutdown(wait=True, cancel_futures=True)
         battle_engine.close_idle_worker()
 
-    def _run(self, state, event, cancel, refine, target_hp, limit, references):
+    def _run(self, state, event, cancel, refine, target_hp, limit, references, review=None):
         def current():
             if cancel.is_set():
                 return False
             try:
                 latest = _snapshot(self.path, self.session)
-                return _event(latest, check_board=False) == event
+                return (_event(latest, check_board=False) == event and
+                        (not review or _token(latest) == _token(state)))
             except (OSError, ValueError, TypeError, KeyError, AttributeError):
                 return False
+        if review and review.verify:
+            return review_trials.verify(state, review, current)
         options = dict(limit=limit, samples=64, seed=75613) if refine else dict(simulation.DEFAULTS, limit=limit)
+        if review:
+            options.update(seed=review.seed, retry=dict(index=review.index, board=review.board,
+                                                        seed=review.seed, missed=review.missed))
         result = simulation.simulate(state, **options, formation_review=target_hp is not None,
-                                     probe_seed=75613 if target_hp is not None else None,
+                                     probe_seed=options["seed"] if review else 75613 if target_hp is not None else None,
                                      cache=references, retain_packet=True, timeout=180 if limit>=256 else 90,
                                      target_hp=target_hp, current=current, timeline=target_hp is not None)
+        if review:
+            result["_seeking"] = True
         return dict(result, limit=result.get("limit", limit))
 
     def _observe(self, active=False):
@@ -557,21 +577,31 @@ class Bridge:
             return dict(self.output, stale=True, status="running" if self.task else self.output["status"],
                         message="等待物品落位")
         limit = _LIMITS.get(argument)
+        review = None
+        match = re.fullmatch(r"review=([1-9][0-9]{0,8}):([1-3])", argument)
+        if match and not self.task and self.output["status"] == "ready":
+            if int(match[1]) == self.report_id and self.requested == self.token:
+                review = self.reviews.request(self.output, int(match[2]))
+            if not review:
+                return dict(self.output, stale=self.requested != self.token, showMessage=True,
+                            message="战报或牌面已变化，请重新模拟", reviewError=True)
+            limit = self.output["limit"]
         if (command == request or limit is not None) and not self.task:
             # Legacy requests increase search breadth on refinement. An explicit
             # cap stays fixed, even when very few distinct boards were legal.
             ready = self.output["status"] == "ready"
             refine = (ready and self.requested == self.token
                       and (limit is None or limit == self.output["limit"]))
-            if refine and self.output["samples"] >= 64 and self.output.get("basisHp") == target:
+            if not review and refine and self.output["samples"] >= 64 and self.output.get("basisHp") == target:
                 return dict(self.output, seq=self.state["seq"])
             if limit is None:
                 limit = 64 if refine else simulation.DEFAULTS["limit"]
             cancel = Event()
             if not self.references or self.references[0] != self.token:
                 self.references = self.token, ReferenceCache()
+            self.review = review
             future = self._submit(self._run, self.state, self.event, cancel, refine, target, limit,
-                                  self.references[1])
+                                  None if review else self.references[1], review)
             # Commit the new board token only with a valid replacement. A failed
             # retry after a sale must leave the old report visibly stale.
             self.task = cancel, future, self.token, refine
@@ -580,13 +610,40 @@ class Bridge:
         elif self.task and self.task[1].done():
             _, future, token, _ = self.task
             self.task = None
+            active, self.review = self.review, None
             try:
                 result = future.result()
-                if formation:
-                    self.output, self.cached = _cache_formation(self.info, result)
-                    self.projections.clear()
+                if active and token != self.token:
+                    return dict(self.output, stale=True)
+                if active and active.verify:
+                    self.reviews.apply(self.output, active, result)
+                    self.output["focus"] = active.index
                 else:
-                    self.output = _summary(self.info, result)
+                    if formation:
+                        updated, self.cached = _cache_formation(self.info, result)
+                        self.projections.clear()
+                    else:
+                        updated = _summary(self.info, result)
+                    if self.requested != token:
+                        self.reviews = review_trials.Reviews()
+                    self.reviews.bind(updated, result.get("_boards"), active.index if active and not formation else None)
+                    if active and not formation:
+                        prior = {r["index"]: r for r in self.output["rows"]}
+                        updated["rows"] = [r if r["index"] == active.index else prior[r["index"]]
+                                           for r in updated["rows"]]
+                    if active:
+                        focus = active.index
+                        if formation:
+                            full = [r for r in updated["rows"] if r.get("review") == "verify"]
+                            focus = next((r["index"] for r in full if r["recommended"]),
+                                         full[0]["index"] if full else next(
+                                             r["index"] for r in updated["rows"] if r["recommended"]))
+                        updated["focus"] = focus
+                        for row in updated["rows"]:
+                            if row["index"] == focus:
+                                row["searched"] = True
+                    self.output = updated
+                self.output.pop("reviewError", None)
                 self.requested = token
                 self.report_id += 1
                 self.output["reportId"] = self.report_id
@@ -594,14 +651,18 @@ class Bridge:
                 # Never put a traceback, file path or malformed engine response on the HUD.
                 reason = str(exc)[:90] if isinstance(exc, ValueError) else "模拟器暂不可用，请重试"
                 if self.output["status"] == "ready":
-                    self.output = dict(self.output, showMessage=True, message="保留上次战报 · " + reason)
+                    self.output = dict(self.output, showMessage=True, message="保留上次战报 · " + reason,
+                                       reviewError=bool(active))
                 else:
                     self.output = dict(self.info, status="error", message=reason)
         if self.task:
             _, _, token, refine = self.task
+            phase = ("verify" if self.review.verify else "seek") if self.review else ""
+            message = {"verify": "正在验证所选站位", "seek": "正在比较新组合"}.get(
+                phase, "正在复测" if refine else "每套初测 16 场")
             return dict(self.output, status="running", seq=self.state["seq"],
                         stale=(self.requested or token) != self.token,
-                        message="每套复测 64 场" if refine else "每套初测 16 场")
+                        reviewing=phase, message=message)
         return dict(self.output, seq=self.state["seq"],
                     stale=bool(self.requested and self.requested != self.token))
 

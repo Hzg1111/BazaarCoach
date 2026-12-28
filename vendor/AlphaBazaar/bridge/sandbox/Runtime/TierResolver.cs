@@ -3,6 +3,9 @@ using BazaarGameShared.Domain.Cards.Interfaces;
 using BazaarGameShared.Domain.Cards.Item;
 using BazaarGameShared.Domain.Cards.Skill;
 using BazaarGameShared.Domain.Core.Types;
+using BazaarGameShared.Domain.Effect;
+using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 
 namespace BazaarSandbox.Runtime;
 
@@ -11,7 +14,67 @@ public static class TierResolver
     /// <summary>game_modes.StandardPrices: table name -> size -> tier -> price, set when a repository loads. A card's
     /// printed value is not in its tiers: the server's cards carry the table's (97.6% of the S20 pool's 175,456 fight-start
     /// SellPrices, the rest run gains), and Long-term Investments, Abacus or Heirlooms read it in a fight.</summary>
-    public static Newtonsoft.Json.Linq.JObject? StandardPrices { get; set; }
+    public static Newtonsoft.Json.Linq.JObject? StandardPrices
+    {
+        get => _prices;
+        set
+        {
+            _prices = value;
+            // A new packet can contain changed data under the same template IDs.
+            _definitions = new();
+        }
+    }
+    private static Newtonsoft.Json.Linq.JObject? _prices;
+
+    // The host installs one immutable set of templates per session. Index by
+    // object identity, not GUID: synthetic training cards can share an ID with
+    // an earlier packet. No mutable card state is shared between simulations.
+    private static ConditionalWeakTable<TCardBase,
+        ConcurrentDictionary<(ETier Tier, EEnchantmentType? Enchant), Definition>> _definitions = new();
+
+    internal static Definition GetDefinition(TCardBase template, ETier tier, EEnchantmentType? enchantment)
+        => _definitions.GetValue(template, static _ => new())
+            .GetOrAdd((tier, enchantment), static (key, card) => new Definition(card, key.Tier, key.Enchant), template);
+
+    internal sealed class Definition
+    {
+        internal readonly Dictionary<ECardAttributeType, int> Attributes;
+        internal readonly CardClocks InitialClocks;
+        internal readonly HashSet<ECardTag> Tags;
+        internal readonly HashSet<EHiddenTag> HiddenTags;
+        internal readonly TCardAbility[] Abilities;
+        internal readonly TCardAura[] Auras;
+
+        internal Definition(TCardBase template, ETier tier, EEnchantmentType? enchantment)
+        {
+            Attributes = Merge(template, tier, enchantment);
+            var clocks = new CardClocks();
+            foreach (var (key, value) in Attributes) clocks.Add(key, value, 1);
+            InitialClocks = clocks;
+            Tags = new(template.Tags);
+            HiddenTags = new(template.HiddenTags);
+            var abilities = new List<TCardAbility>();
+            var auras = new List<TCardAura>();
+            var tierFound = ((IHasTierData)template).Tiers.TryGetValue(tier, out var data);
+            if (tierFound)
+            {
+                foreach (var id in data.AbilityIds)
+                    if (template.Abilities.TryGetValue(id, out var ability)) abilities.Add(ability);
+                foreach (var id in data.AuraIds)
+                    if (template.Auras.TryGetValue(id, out var aura)) auras.Add(aura);
+            }
+            if (enchantment is { } e && template is TCardItem { Enchantments: { } map }
+                && map.TryGetValue(e, out var enchant))
+            {
+                Tags.UnionWith(enchant.Tags);
+                HiddenTags.UnionWith(enchant.HiddenTags);
+                if (tierFound && enchant.Abilities is { } extraAbilities) abilities.AddRange(extraAbilities.Values);
+                if (tierFound && enchant.Auras is { } extraAuras) auras.AddRange(extraAuras.Values);
+            }
+            Abilities = abilities.ToArray();
+            Auras = auras.ToArray();
+        }
+    }
 
     /// <summary>The price the tiers list, inherited like every other attribute (merged: this tier and those below it), else
     /// the table's (as RunData.SellPrice, also for a Tiny card: its printed size). Only the tier's own listing was asked
@@ -40,6 +103,10 @@ public static class TierResolver
     /// value, otherwise every non-starting tier looks like it lost its cooldown.
     /// </summary>
     public static Dictionary<ECardAttributeType, int> Resolve(
+        TCardBase template, ETier tier, EEnchantmentType? enchantment)
+        => new(GetDefinition(template, tier, enchantment).Attributes);
+
+    private static Dictionary<ECardAttributeType, int> Merge(
         TCardBase template, ETier tier, EEnchantmentType? enchantment)
     {
         var merged = new Dictionary<ECardAttributeType, int>();

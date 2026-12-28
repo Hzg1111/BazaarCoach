@@ -87,6 +87,8 @@ internal sealed class PveTransport
     internal bool Stopped;
     internal PveTransport(RuntimePaths paths,string session) {}
     internal void Stop(int wait) { Stopped=true; }
-    internal void RequestRefresh(string key,int targetHp=0,int serial=0,int limit=0) { ++Requests; }
+    internal int ReviewRow, ReviewReport;
+    internal void RequestRefresh(string key,int targetHp=0,int serial=0,int limit=0,int reviewRow=0,int reportId=0)
+    { ++Requests; ReviewRow=reviewRow; ReviewReport=reportId; }
     internal JObject TakeLatest() { var packet=Next; Next=null; return packet; }
 }

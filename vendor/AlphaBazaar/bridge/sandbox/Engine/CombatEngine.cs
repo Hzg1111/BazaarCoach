@@ -180,7 +180,7 @@ public sealed record CombatResult
 /// part the shipped assembly does not contain: the frame loop, aura folding,
 /// trigger dispatch and the action executor.
 /// </summary>
-public sealed class CombatEngine
+public sealed partial class CombatEngine
 {
     private readonly CombatRules _rules;
     private readonly RunContext _run;
@@ -363,6 +363,10 @@ public sealed class CombatEngine
 
     private void RunFrames(int startMs, bool protectTarget, long previewHp = 0)
     {
+        // The last operation of most frames is a successful aura fold. In the
+        // absence of deaths, timed effects and Enrage there are no writes at all
+        // between that fold and the next frame's opening fold.
+        bool settled = false;
         for (_nowMs = startMs; _nowMs < _rules.MaxCombatMs; _nowMs += _rules.FrameMs)
         {
             // Frame order follows the game: advance every cooldown on both sides,
@@ -373,14 +377,18 @@ public sealed class CombatEngine
             // Enrage is settled before the auras are folded, because being
             // Enraged is what switches on the 10% cooldown aura the Base Rage
             // Effect card carries; folding first would run it a frame late.
-            TickEnrage();
+            bool enraged = TickEnrage();
             // A potion still protects the burn tick at its exact expiry. Capture
             // only that boundary; the regular expiry still precedes attacks.
             bool checkExpiry = _timedEffects.Count != 0 && _nowMs - _lastBurnMs >= _rules.BurnIntervalMs;
             bool protectPlayer = checkExpiry && FullyProtected(_player);
             bool protectOpponent = checkExpiry && FullyProtected(_opponent);
-            ExpireTimedEffects();
-            RebuildAuras();
+            if (_timedEffects.Count != 0)
+            {
+                ExpireTimedEffects();
+                settled = false;
+            }
+            if (!settled || enraged) RebuildAuras();
             if (_rules.SummaryOnly) AdvanceQuietFrames();
             TickTempo();
             OpenFrame();
@@ -403,6 +411,8 @@ public sealed class CombatEngine
             }
 
             // Announced before the fight is called, so a revive can answer it.
+            settled = _rules.SummaryOnly && _foldReusable && FoldReusableHere
+                      && !_player.IsDead && !_opponent.IsDead && !_aurasStale;
             AnnounceDeaths(protectTarget);
             if (_player.IsDead || _opponent.IsDead) break;
             // Finish the entire frame so simultaneous hits share the full trace's last point.
@@ -647,15 +657,21 @@ public sealed class CombatEngine
     private void RebuildAuras()
     {
         _aurasStale = false;
+        _eventAtLastFold = _event != null;
         // A fold whose inputs and results are exactly as the last fold left them would only
         // write the same values again; in a fight most folds are such repeats.
         if (_foldReusable && FoldReusableHere)
         {
+            if (_inFight && !CaptureInteractions && SameFightFold()) return;
             _foldRecording = false;
             _foldDiffers = false;
             _foldAt = _foldRefAt = 0;
             WalkFoldState();
-            if (!_foldDiffers && _foldAt == _foldValues.Count && _foldRefAt == _foldRefs.Count) return;
+            if (!_foldDiffers && _foldAt == _foldValues.Count && _foldRefAt == _foldRefs.Count)
+            {
+                if (_inFight && !CaptureInteractions) RememberFightFold();
+                return;
+            }
         }
         var draws = _run.RandomDraws;
         var published = _run.EventsPublished;
@@ -672,8 +688,15 @@ public sealed class CombatEngine
         }
         if (_inFight)
         {
+            int beforePlayer = _player.Health, beforeEnemy = _opponent.Health;
             FollowAuraHealthMax(_player);
             FollowAuraHealthMax(_opponent);
+            // Read values belong to the phase before health was adjusted.
+            // A health-dependent aura may see a different input on the next
+            // event even though the post-fold snapshot is still unchanged.
+            if (_eventFreeAuras && (beforePlayer != _player.Health || beforeEnemy != _opponent.Health))
+                foreach (var (_, type) in _foldReads.Heroes)
+                    if (type == EPlayerAttributeType.Health) { _eventFreeAuras = false; break; }
         }
         // A fold that drew a random number, published an event or hit something unsupported
         // has an effect beyond the values it writes, so it is never skipped after.
@@ -682,10 +705,19 @@ public sealed class CombatEngine
         if (!_foldReusable) return;
         _foldValues.Clear();
         _foldRefs.Clear();
+        if (_foldRefs.Capacity == 0 && _inFight && _passiveRoster is { } roster)
+        {
+            // Board copies dominate allocations on short fights. Pre-size for
+            // the six inventories and the values actually read this time.
+            // Larger tag sets grow as normal, never truncate the comparison.
+            _foldRefs.EnsureCapacity(80 + 2 * roster.Count);
+            _foldValues.EnsureCapacity(32 + 24 * roster.Count + 4 * _foldReads.Cards.Count);
+        }
         _foldRecording = true;
         _foldDiffers = false;
         WalkFoldState();
         _foldRecording = false;
+        if (_inFight && !CaptureInteractions) RememberFightFold();
     }
 
     /// <summary>Set by Run: a fold there moves Health with the auras' Max Health; an inspection fold does not.</summary>
@@ -707,10 +739,57 @@ public sealed class CombatEngine
         side.Health = Math.Min(side.EffectiveHealthMax, side.Health);
     }
 
+    // Roster order is part of the simulation (e.g. seeded target picking).
+    // No skill, socket, stash or effect list changes after AttachPlayerEffects
+    // in a fight. Both transform variants go through Inventory.Remove/AddItem.
+    // Replace the whole snapshot so a caller iterating an old frame or trigger
+    // continues to see that frame even if an effect has just changed the board.
+    private List<CardInstance>? _fightRoster, _passiveRoster;
+    private int _playerLayout, _enemyLayout;
+
+    internal List<CardInstance> FightCards()
+    {
+        if (_fightRoster != null &&
+            _playerLayout == _player.HandInventory.LayoutRevision &&
+            _enemyLayout == _opponent.HandInventory.LayoutRevision)
+            return _fightRoster;
+        _playerLayout = _player.HandInventory.LayoutRevision;
+        _enemyLayout = _opponent.HandInventory.LayoutRevision;
+        var cards = new List<CardInstance>(Size(_player) + Size(_opponent));
+        Append(cards, _player);
+        Append(cards, _opponent);
+        _fightRoster = cards;
+        _passiveRoster = cards;
+        int stash = _player.StashInventory.Cards.Count + _opponent.StashInventory.Cards.Count;
+        if (stash != 0)
+        {
+            _passiveRoster = new List<CardInstance>(cards.Count + stash);
+            _passiveRoster.AddRange(cards);
+            _passiveRoster.AddRange(_player.StashInventory.Cards);
+            _passiveRoster.AddRange(_opponent.StashInventory.Cards);
+        }
+        return cards;
+
+        static int Size(Combatant side) => side.HandInventory.Cards.Count + side.Skills.Count +
+                                             side.Effects.Count + side.SocketInventory.Cards.Count;
+        static void Append(List<CardInstance> list, Combatant side)
+        {
+            list.AddRange(side.HandInventory.Cards);
+            list.AddRange(side.Skills);
+            list.AddRange(side.Effects);
+            list.AddRange(side.SocketInventory.Cards);
+        }
+    }
+
     // A stored item may grant a passive aura or listen for an event if the
     // template explicitly allows it. It never joins the board's cooldowns.
     private IEnumerable<CardInstance> PassiveCards()
     {
+        if (_inFight && !_rules.RunPhase)
+        {
+            FightCards();
+            return _passiveRoster!;
+        }
         var cards = AllCards();
         if (!_rules.RunPhase && _player.StashInventory.Cards.Count != 0)
             cards = cards.Concat(_player.StashInventory.Cards);
@@ -719,10 +798,129 @@ public sealed class CombatEngine
         return cards;
     }
 
+    // An event-sensitive prerequisite, source, condition, value modifier,
+    // or destination prevents reuse across events. Only accept the explicitly
+    // modelled target graph; in particular a positional origin may point at
+    // TriggerSource, and a number may be derived from the last trigger delta.
+    // This check is independent of which prerequisites were true this tick.
+    private bool _eventFreeAuras, _eventAtLastFold, _dynamicSize;
+
+    // Size reads the Tiny layers directly, bypassing the normal attribute
+    // read recorder. Follow the reference engine's event boundaries in a
+    // fight once a size-changing effect can invalidate positional selectors.
+    internal void AuraSizeChanged()
+    {
+        _dynamicSize = true;
+        _eventFreeAuras = false;
+        if (_eventAtLastFold) _foldReusable = false;
+    }
+    private List<CardInstance>? _auraSources;
+    private (int Rev, ECardState State)[] _auraSourcesAt = [];
+
+    private static bool EventFreeAura(TCardAura aura)
+    {
+        static bool Value(ITValue? value) => value switch
+        {
+            null or TFixedValue => true,
+            TReferenceValueCardAttribute read => Card(read.Target) && Value(read.Modifier?.Value),
+            TReferenceValueCardCount count => Card(count.Target) && Value(count.Modifier?.Value),
+            TReferenceValuePlayerAttribute read => Player(read.Target) && Value(read.Modifier?.Value),
+            _ => false
+        };
+        static bool Player(TTargetPlayerBase? target) => target is TTargetPlayerRelative &&
+            (target.Conditions is null ||
+             target.Conditions is BazaarGameShared.Domain.Prerequisites.Conditionals.TPlayerConditionalAttribute a &&
+             Value(a.ComparisonValue));
+        static bool Condition(object? condition)
+        {
+            switch (condition)
+            {
+                case null:
+                case BazaarGameShared.Domain.Prerequisites.Conditionals.TCardConditionalTag:
+                case BazaarGameShared.Domain.Prerequisites.Conditionals.TCardConditionalHiddenTag:
+                case BazaarGameShared.Domain.Prerequisites.Conditionals.TCardConditionalCanCrit:
+                case BazaarGameShared.Domain.Prerequisites.Conditionals.TCardConditionalHasEnchantment:
+                case BazaarGameShared.Domain.Prerequisites.Conditionals.TCardConditionalState:
+                case BazaarGameShared.Domain.Prerequisites.Conditionals.TCardConditionalSize:
+                case BazaarGameShared.Domain.Prerequisites.Conditionals.TCardConditionalTier:
+                case BazaarGameShared.Domain.Prerequisites.Conditionals.TCardConditionalId:
+                case BazaarGameShared.Domain.Prerequisites.Conditionals.TCardConditionalAttributeHighest:
+                    return true;
+                case BazaarGameShared.Domain.Prerequisites.Conditionals.TCardConditionalAttribute attr:
+                    return Value(attr.ComparisonValue);
+                case BazaarGameShared.Domain.Prerequisites.Conditionals.TCardConditionalAnd both
+                     when both.Conditions != null:
+                    foreach (var entry in both.Conditions) if (!Condition(entry)) return false;
+                    return true;
+                case BazaarGameShared.Domain.Prerequisites.Conditionals.TCardConditionalOr either
+                     when either.Conditions != null:
+                    foreach (var entry in either.Conditions) if (!Condition(entry)) return false;
+                    return true;
+                default:
+                    return false;
+            }
+        }
+        static bool Card(TTargetCardBase? target) =>
+            (target is TTargetCardSection or TTargetCardSelf or TTargetCardOccupying or TTargetCardXMost or
+             TTargetCardPositional { Origin: ETargetCardPositionalOriginType.Self }) && Condition(target.Conditions);
+        if (aura.Prerequisites != null)
+            foreach (var test in aura.Prerequisites)
+                if (!(test is TPrerequisiteCardCount count && Card(count.Subject)) &&
+                    !(test is TPrerequisitePlayer subject && Player(subject.Subject))) return false;
+        return aura.Action switch
+        {
+            TAuraActionCardModifyAttribute mod => Card(mod.Target) && Value(mod.Value),
+            TAuraActionPlayerModifyAttribute mod => Player(mod.Target) && Value(mod.Value),
+            TAuraActionCardAddTagsList tags => Card(tags.Target),
+            TAuraActionCardAddTagsBySource tags => Card(tags.Target) && Card(tags.Source),
+            _ => false
+        };
+    }
+
+    private void CollectAuras(IEnumerable<CardInstance> roster, bool cacheable)
+    {
+        _eventFreeAuras = _inFight && !CaptureInteractions && !_rules.RunPhase &&
+                         _run.State == null && AuraFilter == null && !_dynamicSize;
+        _auraSources = cacheable ? _passiveRoster : null;
+        if (_auraSources != null && _auraSourcesAt.Length < _auraSources.Count)
+            _auraSourcesAt = new (int, ECardState)[_auraSources.Count];
+        _deferredAuras.Clear();
+        _stateAuras.Clear();
+        _tagAuras.Clear();
+        int i = 0;
+        foreach (var source in roster)
+        {
+            if (cacheable) _auraSourcesAt[i++] = (source.StructuralRevision, source.State);
+            if (source.State == ECardState.Disabled) continue;
+            foreach (var aura in source.GetActiveAuras())
+            {
+                if (!WorksHere(source, aura.ActiveIn) || DisplayOnly(aura)) continue;
+                if (_rules.RunPhase ? aura.WorksIn == EEffectWorksIn.CombatOnly
+                                    : aura.WorksIn == EEffectWorksIn.OutOfCombatOnly) continue;
+                if (AuraFilter is { } keep && !keep(source, aura)) continue;
+                if (_eventFreeAuras && !EventFreeAura(aura)) _eventFreeAuras = false;
+                if (aura.Action is TAuraActionCardAddTagsList or TAuraActionCardAddTagsBySource)
+                    _tagAuras.Add((source, aura));
+                else if (WritesState(aura)) _stateAuras.Add((source, aura));
+                else _deferredAuras.Add((source, aura));
+            }
+        }
+    }
+
     private void FoldAuras()
     {
-        foreach (var card in PassiveCards())
+        var roster = PassiveCards();
+        bool cacheable = _inFight && !CaptureInteractions && !_rules.RunPhase && _run.State == null && AuraFilter == null;
+        bool sameSources = cacheable && ReferenceEquals(roster, _auraSources);
+        int index = 0;
+        foreach (var card in roster)
         {
+            if (card.QuestEntries.Count != 0) cacheable = false;
+            if (sameSources)
+            {
+                var stamp = _auraSourcesAt[index++];
+                sameSources = stamp.Rev == card.StructuralRevision && stamp.State == card.State;
+            }
             card.AuraAttributes.Clear();
             card.ResetTagsToBase();
         }
@@ -737,27 +935,9 @@ public sealed class CombatEngine
         // its DamageAmount is Custom_0 times the Income the snapshot shows, its own Income
         // included, in all 14 recorded fights (22 = 2 x 11, 6 = 1 x 6, 24 = 3 x 8). Folded in
         // card order, its damage aura ran before its Income aura and read 9 for 18.
-        _deferredAuras.Clear();
-        _stateAuras.Clear();
-        _tagAuras.Clear();
         _heroMultiplyBase.Clear();
-        foreach (var source in PassiveCards())
-        {
-            if (source.State == ECardState.Disabled) continue;
-            foreach (var aura in source.GetActiveAuras())
-            {
-                if (!WorksHere(source, aura.ActiveIn) || DisplayOnly(aura)) continue;
-                // A shop snapshot does not include combat-only tags or value
-                // multipliers (Diving Helmet, Master Salesman, Abacus).
-                if (_rules.RunPhase ? aura.WorksIn == EEffectWorksIn.CombatOnly
-                                    : aura.WorksIn == EEffectWorksIn.OutOfCombatOnly) continue;
-                if (AuraFilter is { } keep && !keep(source, aura)) continue;
-                if (aura.Action is TAuraActionCardAddTagsList or TAuraActionCardAddTagsBySource)
-                    _tagAuras.Add((source, aura));
-                else if (WritesState(aura)) _stateAuras.Add((source, aura));
-                else _deferredAuras.Add((source, aura));
-            }
-        }
+        sameSources &= cacheable;
+        if (!sameSources) CollectAuras(roster, cacheable);
         // Rebuild types before checking any item counts or positional prerequisites.
         // A skill can turn the left neighbour of Dive Weights into an Aquatic.
         FoldTagAuras();
@@ -778,7 +958,7 @@ public sealed class CombatEngine
         // Shield") shields 148 live, which is (40 printed + 20 Rear Shielding + 14 Heavy Mettle)
         // x 2; doubling first, in card order, gave 114, and real-fight's correction of the
         // printed value swung around the doubling and settled on nothing.
-        OrderAuras();
+        if (!sameSources) OrderAuras();
         foreach (var (source, aura, _) in _orderedAuras)
             if (PrerequisitesMet(aura.Prerequisites, source))
                 ApplyAura(source, aura);
@@ -789,7 +969,7 @@ public sealed class CombatEngine
         // one of the 429 landings takes it off again. It counts within the use that set the
         // card flying: Weather Machine flies Lightning Focuser and then slows and freezes it,
         // 500 each live where it slows and freezes for 1000.
-        foreach (var card in AllCards())
+        foreach (var card in _inFight && !_rules.RunPhase ? FightCards() : AllCards())
         {
             if ((card.GetAttributeValue(ECardAttributeType.Flying) ?? 0) <= 0) continue;
             foreach (var reduction in FlyingReductions)
@@ -805,8 +985,42 @@ public sealed class CombatEngine
     private readonly List<object?> _foldRefs = new();
     private readonly FoldReads _foldReads = new();
 
-    /// <summary>Fights only, outside any trigger event (which targeting and values can read).</summary>
-    private bool FoldReusableHere => !_rules.RunPhase && _event is null && _run.State is null;
+    // Compact negative check for the score-only worker. Its fight owns all
+    // cards until scoring is complete. Roster membership is stable until a
+    // hand transform; changing position, tags, base stats, ammo, enchantment
+    // or enabled state invalidates the worker-local generation. The mutable
+    // combat layer often moves only because an unread status is counting
+    // down. The read mask filters out such writes at their source. A changed
+    // revision is never proof of a different result: e.g. a card can be
+    // disabled and restored in one frame. Keep the full comparator below.
+    private List<CardInstance>? _foldRoster;
+    private long _foldTargetsAt, _foldGainsAt;
+    private int _heroInputsAt;
+
+    private void RememberFightFold()
+    {
+        FightCards();
+        _foldRoster = _passiveRoster;
+        _foldTargetsAt = CardInstance.TargetGeneration;
+        _foldGainsAt = CardAttributes.ReadGainChanges;
+    }
+
+    private bool SameFightFold()
+    {
+        foreach (var (card,type,on) in _foldReads.ClockTests)
+            if ((card.CombatGains.GetValueOrDefault(type)>0)!=on) return false;
+        if (_foldTargetsAt != CardInstance.TargetGeneration || _foldGainsAt != CardAttributes.ReadGainChanges ||
+            _foldValues[0] != _run.Day || _foldValues[1] != _run.Hour ||
+            _foldValues[2] != (_run.SandstormActive ? 1 : 0)) return false;
+        int p = _heroInputsAt;
+        foreach (var (side, type) in _foldReads.Heroes)
+            if (_foldValues[p++] != HeroInput(side, type)) return false;
+        FightCards();
+        return ReferenceEquals(_passiveRoster, _foldRoster);
+    }
+
+    /// <summary>Only audited fight-only graphs can be independent of a trigger event.</summary>
+    private bool FoldReusableHere => !_rules.RunPhase && (_event is null || _eventFreeAuras) && _run.State is null;
 
     private void Put(long value)
     {
@@ -824,7 +1038,7 @@ public sealed class CombatEngine
 
     private static long Key(int key, int value) => ((long)key << 32) | (uint)value;
 
-    private void PutMap(Dictionary<ECardAttributeType, int> map)
+    private void PutMap(CardAttributes map)
     {
         Put(map.Count);
         foreach (var (key, value) in map) Put(Key((int)key, value));
@@ -862,6 +1076,13 @@ public sealed class CombatEngine
         Put(_run.SandstormActive ? 1 : 0);
         WalkSide(_player);
         if (!_foldDiffers) WalkSide(_opponent);
+        foreach (var (card,type,_) in _foldReads.ClockTests)
+        {
+            Put(card.BaseAttributes.TryGetValue(type,out var b) ? b : long.MinValue);
+            Put(card.Deltas.TryGetValue(type,out var d) ? d : long.MinValue);
+            Put(card.Overrides.ContainsKey(type) ? 1 : 0);
+            Put(card.CombatGains.GetValueOrDefault(type)>0 ? 1 : 0);
+        }
         // Attributes by what the last fold read: their layers below the auras. A Hasted card
         // counts its Haste down every frame, which matters only to a fold that reads it.
         foreach (var (card, type) in _foldReads.Cards)
@@ -873,22 +1094,26 @@ public sealed class CombatEngine
             Put(card.Overrides.ContainsKey(type) ? 1 : 0);
             if (type == ECardAttributeType.Ammo) Put(card.HasAmmoAttribute ? card.Ammo : long.MinValue);
         }
+        if (_foldRecording) _heroInputsAt = _foldValues.Count;
         foreach (var (side, type) in _foldReads.Heroes)
         {
             if (_foldDiffers) return;
-            Put(type switch
-            {
-                EPlayerAttributeType.Health => side.Health,
-                EPlayerAttributeType.HealthMax => side.HealthMax,
-                EPlayerAttributeType.Shield => side.Shield,
-                EPlayerAttributeType.Burn => side.Burn,
-                EPlayerAttributeType.Poison => side.Poison,
-                EPlayerAttributeType.HealthRegen => side.Regen,
-                EPlayerAttributeType.Tempo => side.Tempo,
-                _ => side.Extra.TryGetValue(type, out var extra) ? extra : long.MinValue,
-            });
+            Put(HeroInput(side, type));
         }
     }
+
+    private static long HeroInput(Combatant side, EPlayerAttributeType type)
+        => type switch
+        {
+            EPlayerAttributeType.Health => side.Health,
+            EPlayerAttributeType.HealthMax => side.HealthMax,
+            EPlayerAttributeType.Shield => side.Shield,
+            EPlayerAttributeType.Burn => side.Burn,
+            EPlayerAttributeType.Poison => side.Poison,
+            EPlayerAttributeType.HealthRegen => side.Regen,
+            EPlayerAttributeType.Tempo => side.Tempo,
+            _ => side.Extra.TryGetValue(type, out var extra) ? extra : long.MinValue,
+        };
 
     private void WalkSide(Combatant side)
     {
@@ -1204,7 +1429,7 @@ public sealed class CombatEngine
                 List<ICard> targets;
                 try
                 {
-                    targets = modify.Target.GetTargets(Targeting(source));
+                    targets = AuraTargets(modify.Target, source);
                 }
                 catch (Exception)
                 {
@@ -1213,16 +1438,21 @@ public sealed class CombatEngine
                 }
 
                 var perTarget = TargetCardRead(modify.Value);
-                foreach (var target in targets.OfType<CardInstance>())
+                foreach (var candidate in targets)
                 {
+                    if (candidate is not CardInstance target) continue;
                     if (!target.Holds(modify.AttributeType)) continue;
-                    var current = target.GetAttributeValue(modify.AttributeType) ?? 0;
+                    // Add/subtract do not consume the prior value. Recording it as an
+                    // aura input would force a rebuild on unrelated permanent gains.
+                    var current = _inFight && !CaptureInteractions &&
+                        modify.Operation is EAttributeModifierOperation.Add or EAttributeModifierOperation.Subtract
+                        ? 0 : target.GetAttributeValue(modify.AttributeType) ?? 0;
                     var delta = ModifierDelta(modify.Operation, current, perTarget is null
                                                   ? ResolveValue(modify.Value, source)
                                                   : ResolveForTarget(perTarget, source, target));
                     target.AuraAttributes[modify.AttributeType] =
                         target.AuraAttributes.GetValueOrDefault(modify.AttributeType) + delta;
-                    if (delta != 0 && _seenAuraEdges.Add((source, target, null,
+                    if (CaptureInteractions && delta != 0 && _seenAuraEdges.Add((source, target, null,
                                                          modify.AttributeType.ToString())))
                         RecordCardInteraction("aura", source, target, delta,
                                               modify.AttributeType.ToString());
@@ -1246,7 +1476,9 @@ public sealed class CombatEngine
                 var value = ResolveValue(playerModify.Value, source);
                 foreach (var combatant in targets.OfType<Combatant>())
                 {
-                    var current = combatant.GetAttributeValue(playerModify.AttributeType) ?? 0;
+                    var current = _inFight && !CaptureInteractions &&
+                        playerModify.Operation is EAttributeModifierOperation.Add or EAttributeModifierOperation.Subtract
+                        ? 0 : combatant.GetAttributeValue(playerModify.AttributeType) ?? 0;
                     // Additive multipliers add up on one base (what the adds left), not on each other: Belt's 40% and
                     // Growth Spurt's 10% are +50%, as their operation's name says. The base is taken at the first multiplier.
                     if (HeroMultiplies(aura) && !_heroMultiplyBase.TryAdd((combatant, playerModify.AttributeType), current)
@@ -1255,7 +1487,7 @@ public sealed class CombatEngine
                     var delta = ModifierDelta(playerModify.Operation, current, value);
                     combatant.AuraExtra[playerModify.AttributeType] =
                         combatant.AuraExtra.GetValueOrDefault(playerModify.AttributeType) + delta;
-                    if (delta != 0 && _seenAuraEdges.Add((source, null, combatant,
+                    if (CaptureInteractions && delta != 0 && _seenAuraEdges.Add((source, null, combatant,
                                                          playerModify.AttributeType.ToString())))
                         RecordPlayerInteraction("aura", source, combatant, delta,
                                                 playerModify.AttributeType.ToString());
@@ -1280,7 +1512,8 @@ public sealed class CombatEngine
                              .OfType<CardInstance>())
                     foreach (var tag in addTags.Tags)
                     {
-                        added |= target.Tags.Add(tag);
+                        if (target.Tags.Add(tag)) { added = true; target.MarkBoardChanged(); }
+                        if (!CaptureInteractions) continue;
                         var detail = "tag:" + tag;
                         if (_seenAuraEdges.Add((source, target, null, detail)))
                             RecordCardInteraction("aura-tag", source, target, 1, detail);
@@ -1300,7 +1533,9 @@ public sealed class CombatEngine
                     {
                         // Types only: live, Hunter's Sled, Cargo Shorts and Cauldron have every type of the board and
                         // none of its hidden tags (S20 pool: 0 of their copies carry one the card does not print).
-                        foreach (var tag in donor.Tags) added |= target.Tags.Add(tag);
+                        foreach (var tag in donor.Tags)
+                            if (target.Tags.Add(tag)) { added = true; target.MarkBoardChanged(); }
+                        if (!CaptureInteractions) continue;
                         var detail = "tags-from:" + donor.Name;
                         if (_seenAuraEdges.Add((source, target, null, detail)))
                             RecordCardInteraction("aura-tag", source, target, 1, detail);
@@ -1352,52 +1587,125 @@ public sealed class CombatEngine
     }
 
     private readonly List<ReactionLane> _reactionLanes = new();
+    private readonly List<ReactionLane> _readyLanes = new();
     private readonly List<DelayedReaction> _reactionsToAddNextFrame = new();
     private readonly HashSet<long> _beforeUseQueued = new();
     private readonly Dictionary<long, PendingUse> _pendingUses = new();
 
     private readonly List<CardInstance> _readyCards = new();
-    private readonly List<CardInstance> _frameCards = new();
+    private readonly List<ScheduledUse> _dueUses = new();
 
-    // Only advance through frames in which the sole change is plain cooldown
-    // progress. Keep the first frame with an event in the regular loop, in
-    // particular the frame *before* a shot when before-use listeners run.
+    private readonly record struct QuietClock(CardInstance Card, int Rate, int Haste, int Slow, int Freeze);
+    private readonly List<QuietClock> _quietClocks = new();
+
+    // Advance only through frames in which the sole changes are deterministic
+    // cooldown and status clocks. Leave the frame of every transition in the
+    // regular loop, including the frame before a scheduled shot.
     private void AdvanceQuietFrames()
     {
         if (!_foldReusable || !FoldReusableHere || _aurasStale ||
-            _playerRunsTempo || _opponentRunsTempo || _timedEffects.Count != 0 ||
-            _sandstormForced || _sandstormActive || _scheduledUses.Count != 0 ||
-            _reactionsToAddNextFrame.Count != 0 || _pendingUses.Count != 0 ||
+            _timedEffects.Count != 0 || (_sandstormForced && !_sandstormActive) ||
+            _reactionsToAddNextFrame.Count != 0 ||
             _deathAnnounced.Count != 0 || _player.IsDead || _opponent.IsDead ||
             (_player.GetAttributeValue(EPlayerAttributeType.Enraged) ?? 0) > 0 ||
             (_opponent.GetAttributeValue(EPlayerAttributeType.Enraged) ?? 0) > 0) return;
-        foreach (var lane in _reactionLanes)
-            if (lane.Pending.Count != 0) return;
-
-        var boundary = Math.Min(_rules.MaxCombatMs - 1, _rules.SandstormDamageStartMs);
-        if (!_sandstormWarned) boundary = Math.Min(boundary, _rules.SandstormWarningMs);
-        boundary = Math.Min(boundary, _lastBurnMs + _rules.BurnIntervalMs);
-        boundary = Math.Min(boundary, _lastPoisonMs + _rules.PoisonIntervalMs);
         var step = _rules.FrameMs;
-        var frames = (boundary - _nowMs) / step;
-        if (frames <= 1) return;
-
-        _frameCards.Clear();
-        foreach (var card in AllCards())
+        var boundary = Math.Min(_rules.MaxCombatMs - 1, _sandstormActive
+            ? _sandstormNextTickMs : _rules.SandstormDamageStartMs);
+        if (!_sandstormWarned) boundary = Math.Min(boundary, _rules.SandstormWarningMs);
+        foreach (var use in _scheduledUses)
+            boundary = Math.Min(boundary, use.DueMs - step);
+        foreach (var lane in _reactionLanes)
+            if (lane.Pending.Count != 0) boundary = Math.Min(boundary, lane.NextReadyMs);
+        if (boundary <= _nowMs) return;
+        if (_rules.TempoEnabled)
         {
-            if (card.State != ECardState.Alive || card.IsPassive) continue;
-            if ((card.GetAttributeValue(ECardAttributeType.Haste) ?? 0) > 0 ||
-                (card.GetAttributeValue(ECardAttributeType.Slow) ?? 0) > 0 ||
-                (card.GetAttributeValue(ECardAttributeType.Freeze) ?? 0) > 0) return;
-            var remaining = EffectiveCooldown(card, step) - card.CooldownProgressMs;
-            if (remaining <= step) return;
-            frames = Math.Min(frames, (remaining - 1) / step);
-            if (frames <= 1) return;
-            _frameCards.Add(card);
+            if (_playerRunsTempo)
+                boundary = (int)Math.Min(boundary, (long)_lastPlayerTempoMs + EffectiveTempoInterval(_player));
+            if (_opponentRunsTempo)
+                boundary = (int)Math.Min(boundary, (long)_lastOpponentTempoMs + EffectiveTempoInterval(_opponent));
         }
+        // A clock with no active stacks has no observable ticks. Keep its
+        // phase for a status that might be applied in the destination frame.
+        var burn = _rules.BurnIntervalMs;
+        var poison = _rules.PoisonIntervalMs;
+        if (burn <= 0 || poison <= 0 || burn % step != 0 || poison % step != 0) return;
+        if (_player.Burn > 0 || _opponent.Burn > 0)
+            boundary = Math.Min(boundary, _lastBurnMs + burn);
+        if (_player.Poison > 0 || _opponent.Poison > 0 ||
+            _player.EffectiveRegen > 0 || _opponent.EffectiveRegen > 0)
+            boundary = Math.Min(boundary, _lastPoisonMs + poison);
+        var frames = (boundary - _nowMs) / step;
+        if (frames < 1) return;
+
+        _quietClocks.Clear();
+        bool statuses = false;
+        foreach (var card in FightCards())
+        {
+            if (card.State != ECardState.Alive) continue;
+            var cooldown = EffectiveCooldown(card, step);
+            if (cooldown <= 0) continue;
+            int haste = card.GetAttributeValue(ECardAttributeType.Haste) ?? 0;
+            int slow = card.GetAttributeValue(ECardAttributeType.Slow) ?? 0;
+            int freeze = card.GetAttributeValue(ECardAttributeType.Freeze) ?? 0;
+            int rate = step;
+            if (haste > 0 || slow > 0 || freeze > 0)
+            {
+                // Spend writes the *resolved* remainder into CombatGains. Only
+                // skip if this is the sole contributor to each active timer.
+                if (card.QuestEntries.Count != 0) return;
+                if (!BoundStatus(card, ECardAttributeType.Haste, haste, step, ref frames) ||
+                    !BoundStatus(card, ECardAttributeType.Slow, slow, step, ref frames) ||
+                    !BoundStatus(card, ECardAttributeType.Freeze, freeze, step, ref frames)) return;
+                statuses = true;
+                rate = freeze > 0 ? 0 : ClockRate(cooldown, haste, slow);
+            }
+            if (rate != 0)
+            {
+                var remaining = cooldown - card.CooldownProgressMs;
+                if (remaining <= rate) return;
+                frames = Math.Min(frames, (remaining - 1) / rate);
+            }
+            _quietClocks.Add(new QuietClock(card, rate, haste, slow, freeze));
+        }
+        if (statuses)
+            foreach (var read in _foldReads.Cards)
+                if (read.Type is ECardAttributeType.Haste or ECardAttributeType.Freeze or ECardAttributeType.Slow)
+                    return;
         var delta = frames * step;
-        foreach (var card in _frameCards) card.CooldownProgressMs += delta;
+        _frozenThisFrame.Clear();
+        foreach (var clock in _quietClocks)
+        {
+            var card = clock.Card;
+            card.CooldownProgressMs += clock.Rate * frames;
+            if (clock.Haste > 0) card.CombatGains[ECardAttributeType.Haste] = clock.Haste - delta;
+            if (clock.Slow > 0) card.CombatGains[ECardAttributeType.Slow] = clock.Slow - delta;
+            if (clock.Freeze > 0)
+            {
+                card.CombatGains[ECardAttributeType.Freeze] = clock.Freeze - delta;
+                _frozenThisFrame.Add(card);
+            }
+        }
         _nowMs += delta;
+        _lastBurnMs += ((_nowMs - 1 - _lastBurnMs) / burn) * burn;
+        _lastPoisonMs += ((_nowMs - 1 - _lastPoisonMs) / poison) * poison;
+    }
+
+    private static bool BoundStatus(CardInstance card, ECardAttributeType type, int value, int step, ref int frames)
+    {
+        if (value <= 0) return true;
+        if (value <= step || card.CombatGains.GetValueOrDefault(type) != value) return false;
+        frames = Math.Min(frames, (value - 1) / step);
+        return true;
+    }
+
+    private int ClockRate(int cooldownMax, int haste, int slow)
+    {
+        int step = _rules.FrameMs;
+        // Haste and Slow cancel. Haste alone cannot beat MinHastedCycleMs.
+        if (haste > 0 && slow <= 0)
+            return Math.Max(step, Math.Min(step * 2, step * cooldownMax / _rules.MinHastedCycleMs));
+        return slow > 0 && haste <= 0 ? step / 2 : step;
     }
 
     /// <summary>
@@ -1412,9 +1720,10 @@ public sealed class CombatEngine
         var ready = _readyCards;
         ready.Clear();
         _frozenThisFrame.Clear();
-        _frameCards.Clear();
-        _frameCards.AddRange(AllCards());
-        foreach (var card in _frameCards)
+        // FightCards publishes a new list after a transform, so this snapshot
+        // remains valid if an expiring status changes the board synchronously.
+        var snapshot = _rules.RunPhase ? AllCards().ToList() : FightCards();
+        foreach (var card in snapshot)
         {
             if (card.State != ECardState.Alive) continue;
             if (card.IsPassive) continue;
@@ -1436,16 +1745,7 @@ public sealed class CombatEngine
             }
 
             var cooldownMax = EffectiveCooldown(card, _rules.FrameMs);
-            var rate = _rules.FrameMs;
-            if (haste > 0) rate *= 2;
-            if (slow > 0) rate /= 2;
-            // Haste and Slow together run at the plain rate, and the cap only bites
-            // on what is left of the speed-up (1-second items: 54 of 54 frames at 50).
-            if (rate > _rules.FrameMs)
-                rate = Math.Max(_rules.FrameMs,
-                    Math.Min(rate, _rules.FrameMs * cooldownMax / _rules.MinHastedCycleMs));
-
-            card.CooldownProgressMs += rate;
+            card.CooldownProgressMs += ClockRate(cooldownMax, haste, slow);
             if (cooldownMax <= 0 || card.CooldownProgressMs < cooldownMax) continue;
 
             // Crossing the ready boundary resets to a full cooldown; overshoot
@@ -1462,19 +1762,36 @@ public sealed class CombatEngine
         // items act in for the rest of the fight (412 of 413 later frames). The engine used to
         // book the player first: a day-7 monster's heals then came after Silver Stake's hit
         // instead of being wasted at full Health before it.
-        if (ready.Count == 1) ScheduleUse(ready[0]);
-        else if (ready.Count > 1)
-            foreach (var card in ready.OrderBy(card => ReferenceEquals(OwnerOf(card), _player) ? 1 : 0)
-                                      .ThenBy(card => card.LeftSocketId is { } socket ? (int)socket : 99))
-                ScheduleUse(card);
+        if (ready.Count > 1)
+        {
+            // Stable insertion sort for the small set of simultaneous uses.
+            (int Side, int Socket) Order(CardInstance card) =>
+                (ReferenceEquals(OwnerOf(card), _player) ? 1 : 0,
+                 card.LeftSocketId is { } socket ? (int)socket : 99);
+            for (var i = 1; i < ready.Count; i++)
+            {
+                var card = ready[i];
+                int j = i;
+                var key = Order(card);
+                while (j > 0 && Order(ready[j-1]).CompareTo(key) > 0)
+                {
+                    ready[j] = ready[j-1];
+                    j--;
+                }
+                ready[j] = card;
+            }
+        }
+        foreach (var card in ready) ScheduleUse(card);
         if (_scheduledUses.Count == 0) return;
         PrepareNextFrameUses();
 
-        var due = _scheduledUses.Where(use => use.DueMs <= _nowMs)
-                                .OrderBy(use => use.DueMs)
-                                .ThenBy(use => use.UseId)
-                                .ToList();
-        foreach (var use in due)
+        _dueUses.Clear();
+        foreach (var use in _scheduledUses)
+            if (use.DueMs <= _nowMs) _dueUses.Add(use);
+        if (_dueUses.Count > 1)
+            _dueUses.Sort(static (a, b) => a.DueMs != b.DueMs
+                ? a.DueMs.CompareTo(b.DueMs) : a.UseId.CompareTo(b.UseId));
+        foreach (var use in _dueUses)
         {
             _scheduledUses.Remove(use);
             _beforeUseQueued.Remove(use.UseId);
@@ -1510,12 +1827,18 @@ public sealed class CombatEngine
         // A before-use listener is itself an effect. Queue it one frame before
         // the shot so the official one-frame enqueue delay lets it resolve in
         // the same CombatSim frame as that shot.
-        foreach (var use in _scheduledUses
-                     .Where(use => use.DueMs == _nowMs + _rules.FrameMs)
-                     .OrderBy(use => use.UseId))
+        // UseIds are appended monotonically. Notifications can append more
+        // uses recursively, but only OpenFrame removes any, after these two
+        // passes. Capture each pass's original extent just like OrderBy.
+        int next = _nowMs + _rules.FrameMs;
+        int count = _scheduledUses.Count;
+        for (int i = 0; i < count; ++i)
         {
+            var use = _scheduledUses[i];
+            if (use.DueMs != next) continue;
             if (!_beforeUseQueued.Add(use.UseId)) continue;
-            Notify<TTriggerOnBeforeItemUsed>(new TriggerScope
+            if (!AnyoneListensFor(typeof(TTriggerOnBeforeItemUsed))) continue;
+            NotifyListeners<TTriggerOnBeforeItemUsed>(new TriggerScope
             {
                 SubjectCard = use.Host,
                 SourceCard = use.Host,
@@ -1532,11 +1855,12 @@ public sealed class CombatEngine
         // which takes Multicast from Tempo gained, its second shot on the first use. Only
         // single shots were seen; a later multicast shot is taken the same way, one frame
         // before it. The crit roll and the gates move forward with them, for those cards only.
-        foreach (var use in _scheduledUses
-                     .Where(use => use.DueMs == _nowMs + _rules.FrameMs)
-                     .OrderBy(use => use.UseId)
-                     .ToList())
-            OpenImmediate(use);
+        count = _scheduledUses.Count;
+        for (int i = 0; i < count; ++i)
+        {
+            var use = _scheduledUses[i];
+            if (use.DueMs == next) OpenImmediate(use);
+        }
     }
 
     /// <summary>Shots whose Immediate abilities already ran: the crit and the gated rest.</summary>
@@ -1546,12 +1870,20 @@ public sealed class CombatEngine
     {
         var card = use.Host;
         if (card.State != ECardState.Alive || _openedUses.ContainsKey(use.UseId)) return;
-        var onUse = card.GetActiveAbilities().Where(ability => ability.Trigger is TTriggerOnCardFired).ToList();
-        if (!onUse.Any(ability => ability.Priority == EEffectPriority.Immediate)) return;
+        var abilities = card.GetActiveAbilities();
+        var snapshot = abilities as TCardAbility[] ?? abilities.ToArray();
+        if (!Array.Exists(snapshot, static ability => ability.Trigger is TTriggerOnCardFired &&
+                                                     ability.Priority == EEffectPriority.Immediate)) return;
         var isCrit = RollCrit(card);
-        var gated = onUse.Where(ability => PrerequisitesMet(ability.Prerequisites, card)).ToList();
-        _openedUses[use.UseId] = (isCrit, gated.Where(a => a.Priority != EEffectPriority.Immediate).ToList());
-        foreach (var ability in gated.Where(a => a.Priority == EEffectPriority.Immediate))
+        var now = new List<TCardAbility>();
+        var remaining = new List<TCardAbility>();
+        foreach (var ability in snapshot)
+        {
+            if (ability.Trigger is not TTriggerOnCardFired || !PrerequisitesMet(ability.Prerequisites, card)) continue;
+            (ability.Priority == EEffectPriority.Immediate ? now : remaining).Add(ability);
+        }
+        _openedUses[use.UseId] = (isCrit, remaining);
+        foreach (var ability in now)
         {
             RecordAbilityExecution(card, ability);
             Execute(ability.Action, card, isCrit, use.UseId);
@@ -1580,8 +1912,8 @@ public sealed class CombatEngine
     /// </summary>
     public static int EffectiveCooldown(CardInstance card, int frameMs)
     {
-        if ((card.PrintedCooldown ?? 0) <= 0) return 0;
-        return Math.Max(frameMs, card.GetAttributeValue(ECardAttributeType.CooldownMax) ?? 0);
+        var cooldown = card.GetAttributeValue(ECardAttributeType.CooldownMax) ?? 0;
+        return cooldown > 0 ? Math.Max(frameMs, cooldown) : 0;
     }
 
     /// <summary>
@@ -1658,7 +1990,7 @@ public sealed class CombatEngine
             multicast = Math.Max(1, card.GetAttributeValue(ECardAttributeType.Multicast) ?? 1);
         // One activation, however many casts: "use" (and the server's UseCount) counts each
         // cast, reference UsageCount counts this.
-        Record("activate", OwnerOf(card), multicast, card.Name, card);
+        if (CaptureInteractions) Record("activate", OwnerOf(card), multicast, card.Name, card);
         for (var cast = 1; cast < multicast; cast++)
             _scheduledUses.Add(new ScheduledUse(
                 card, first.DueMs + cast * _rules.MulticastDelayMs, ++_nextUseId));
@@ -1678,35 +2010,47 @@ public sealed class CombatEngine
         // which only starts it Flying, and blows on the second with 440-480 damage
         // built up from Burn. Ungated, it blew on the first for 120. A shot with
         // Immediate abilities was gated and rolled a frame earlier (OpenImmediate).
-        bool isCrit;
-        List<TCardAbility> abilities;
+        int pending = 0;
         if (_openedUses.Remove(use.UseId, out var opened))
-            (isCrit, abilities) = opened;
+        {
+            foreach (var ability in opened.Remaining) QueueAbility(ability, opened.IsCrit);
+        }
         else
         {
-            isCrit = RollCrit(card);
-            abilities = card.GetActiveAbilities()
-                .Where(ability => ability.Trigger is TTriggerOnCardFired
-                                  && PrerequisitesMet(ability.Prerequisites, card))
-                .ToList();
+            var isCrit = RollCrit(card);
+            var abilities = card.GetActiveAbilities();
+            if (abilities is TCardAbility[] fixedList)
+            {
+                foreach (var ability in fixedList) TryQueue(ability);
+            }
+            else foreach (var ability in abilities) TryQueue(ability);
+            void TryQueue(TCardAbility ability)
+            {
+                if (ability.Trigger is TTriggerOnCardFired && PrerequisitesMet(ability.Prerequisites, card))
+                    QueueAbility(ability, isCrit);
+            }
         }
-        if (abilities.Count == 0)
+        if (pending == 0)
         {
             AnnounceUse(card);
             DispatchItemUsed(card);
             return;
         }
-
-        _pendingUses[use.UseId] = new PendingUse(card, abilities.Count);
-        foreach (var ability in abilities)
+        _pendingUses[use.UseId] = new PendingUse(card, pending);
+        // EnqueueReaction only appends data. No delivery is allowed until
+        // all of this frame's gates and all uses have been collected.
+        void QueueAbility(TCardAbility ability, bool isCrit)
+        {
+            pending++;
             EnqueueReaction(new DelayedReaction(card, ability, card,
                 nameof(TTriggerOnCardFired), null, use.UseId, isCrit), nextFrame: false);
+        }
     }
 
     private void AnnounceUse(CardInstance card)
     {
         card.FireCount++;
-        Record("use", OwnerOf(card), 0, card.Name, card);
+        if (CaptureInteractions) Record("use", OwnerOf(card), 0, card.Name, card);
     }
 
     private int _forceUseDepth;
@@ -1749,8 +2093,9 @@ public sealed class CombatEngine
         if (_nowMs - _lastBurnMs >= _rules.BurnIntervalMs)
         {
             _lastBurnMs = _nowMs;
-            foreach (var side in new[] { _player, _opponent })
+            for (int i = 0; i < 2; i++)
             {
+                var side = i == 0 ? _player : _opponent;
                 if (side.Burn <= 0) continue;
                 // Protected ticks neither deal damage nor consume a stack.
                 if ((ReferenceEquals(side, _player) ? protectPlayer : protectOpponent) || FullyProtected(side)) continue;
@@ -1773,8 +2118,9 @@ public sealed class CombatEngine
 
         if (_nowMs - _lastPoisonMs < _rules.PoisonIntervalMs) return;
         _lastPoisonMs = _nowMs;
-        foreach (var side in new[] { _player, _opponent })
+        for (int i = 0; i < 2; i++)
         {
+            var side = i == 0 ? _player : _opponent;
             // Poison bypasses shield and is emitted independently even when
             // regeneration in the same frame offsets some or all of the loss.
             if (side.Poison > 0)
@@ -2270,8 +2616,8 @@ public sealed class CombatEngine
     /// the text, not seen live.</summary>
     private void NotifyDamaged(Combatant victim, int amount, CardInstance? sourceCard)
     {
-        if (amount > 0)
-            Notify<TTriggerOnPlayerDamaged>(new TriggerScope { SubjectPlayer = victim, SourceCard = sourceCard, Amount = amount });
+        if (amount > 0 && AnyoneListensFor(typeof(TTriggerOnPlayerDamaged)))
+            NotifyListeners<TTriggerOnPlayerDamaged>(new TriggerScope { SubjectPlayer = victim, SourceCard = sourceCard, Amount = amount });
     }
 
     private static int AfterReduction(Combatant victim, int amount)
@@ -2429,31 +2775,8 @@ public sealed class CombatEngine
                               string? triggerKind = null,
                               bool delayed = false)
     {
-        // Grabinator records permission to copy the destroyed item in an earlier
-        // Immediate listener on this same trigger. Its mirror must read that
-        // counter after the write, while the victim is still on the board.
-        static bool ReadMirrorGateAtExecution(TCardAbility ability)
-            => ability is { Trigger: TTriggerOnBeforeCardDestroyed, Priority: EEffectPriority.Immediate,
-                            Action: TActionCardMirrorTransform };
-
-        bool ListenerGate(TCardAbility ability, CardInstance card)
-        {
-            if (ReadMirrorGateAtExecution(ability)) return true;
-            // Grabinator's counter checks Multicast == 1. As in BookFollowUps,
-            // an unprinted shot count means one. Expose it only for this gate.
-            const ECardAttributeType shots = ECardAttributeType.Multicast;
-            if (ability is not { Trigger: TTriggerOnBeforeCardDestroyed, Priority: EEffectPriority.Immediate,
-                                 Action: TActionCardModifyAttribute { AttributeType: ECardAttributeType.Custom_0 } }
-                || !card.GetActiveAbilities().Any(ReadMirrorGateAtExecution)
-                || card.GetAttributeValue(shots) is not null)
-                return PrerequisitesMet(ability.Prerequisites, card);
-            card.BaseAttributes[shots] = 1;
-            try { return PrerequisitesMet(ability.Prerequisites, card); }
-            finally { card.BaseAttributes.Remove(shots); }
-        }
-
-        var queued = new List<QueuedEffect>();
-        var quests = new List<(CardInstance Card, TQuestEntry Entry)>();
+        List<QueuedEffect>? queued = null;
+        List<(CardInstance Card, TQuestEntry Entry)>? quests = null;
         // A trigger index entry is already a snapshot. Replacement or
         // enchantment invalidates the index, never the list being traversed.
         foreach (var card in cards as List<CardInstance> ?? cards.ToList())
@@ -2465,7 +2788,7 @@ public sealed class CombatEngine
                 foreach (var entry in card.QuestEntries)
                     if (!entry.IsComplete(card) && matches(QuestListener(entry), card)
                         && PrerequisitesMet(entry.Prerequisites, card))
-                        quests.Add((card, entry));
+                        (quests ??= new()).Add((card, entry));
             foreach (var ability in card.GetActiveAbilities())
             {
                 if (!WorksHere(card, ability.ActiveIn)) continue;
@@ -2481,43 +2804,82 @@ public sealed class CombatEngine
                 // the run phase; RunSimulator.Fight carries the count out of the fight).
                 if (!_rules.RunPhase && ability.WorksIn == EEffectWorksIn.OutOfCombatOnly) continue;
                 if (!matches(ability, card)) continue;
-                // Gated on the state at the moment the trigger fired, not on the
-                // state left behind by the listener that ran before this one.
-                //
-                // "The first time you fall below half Health, Heal 30% of your Max
-                // Health" is four abilities on one card: three effects gated on a
-                // counter, and an Immediate one that sets the counter. Read the
-                // gates at execution time and the heal fires first, puts you back
-                // above half Health, and the counter's own "below half" gate then
-                // fails -- so the counter never closes and the card heals on every
-                // hit for the rest of the fight. It healed thirty times against
-                // Mr. Moo before this.
-                //
-                // Effects still resolve in priority order and still see each
-                // other's results; it is only the gates that are snapshotted.
-                // Between fights the server reads each gate as its ability comes up instead: Business
-                // Card counts a merchant visit (ability 1) and upgrades at the fifth (ability 2,
-                // "Custom_1 is 5") on that same visit, not the next.
-                if (!_rules.RunPhase && !ListenerGate(ability, card)) continue;
-                // Immediate is the current enum spelling of the recovered
-                // priority-500 synchronous path. Ordinary listeners enter their
-                // next-frame/lane queue; Immediate bookkeeping executes inside
-                // the publishing frame and is still protected by the recursion
-                // guard below.
-                if (delayed && ability.Priority != EEffectPriority.Immediate)
-                {
-                    _reactionsToAddNextFrame.Add(new DelayedReaction(
-                        card, ability, triggerSource, triggerKind, _event));
-                    continue;
-                }
-                queued.Add(new QueuedEffect(card, ability, 0));
+                QueueListener(card, ability, triggerSource, triggerKind, delayed, ref queued);
             }
         }
+        if (queued is not null) ExecuteListeners(queued, triggerSource, triggerKind);
+        if (quests is not null)
+            foreach (var (card, entry) in quests) AdvanceQuest(card, entry);
+    }
 
-        if (queued.Count == 0 && quests.Count == 0) return;
+    // Grabinator records permission to copy the destroyed item in an earlier
+    // Immediate listener on this same trigger. Its mirror must read that
+    // counter after the write, while the victim is still on the board.
+    private static bool ReadMirrorGateAtExecution(TCardAbility ability)
+        => ability is { Trigger: TTriggerOnBeforeCardDestroyed, Priority: EEffectPriority.Immediate,
+                        Action: TActionCardMirrorTransform };
+
+    private bool ListenerGate(TCardAbility ability, CardInstance card)
+    {
+        if (ReadMirrorGateAtExecution(ability)) return true;
+        // Grabinator's counter checks Multicast == 1. As in BookFollowUps,
+        // an unprinted shot count means one. Expose it only for this gate.
+        const ECardAttributeType shots = ECardAttributeType.Multicast;
+        if (ability is not { Trigger: TTriggerOnBeforeCardDestroyed, Priority: EEffectPriority.Immediate,
+                             Action: TActionCardModifyAttribute { AttributeType: ECardAttributeType.Custom_0 } }
+            || !card.GetActiveAbilities().Any(ReadMirrorGateAtExecution)
+            || card.GetAttributeValue(shots) is not null)
+            return PrerequisitesMet(ability.Prerequisites, card);
+        card.BaseAttributes[shots] = 1;
+        try { return PrerequisitesMet(ability.Prerequisites, card); }
+        finally { card.BaseAttributes.Remove(shots); }
+    }
+
+    private void QueueListener(CardInstance card, TCardAbility ability, CardInstance? triggerSource,
+                               string? triggerKind, bool delayed, ref List<QueuedEffect>? queued)
+    {
+        // Gated on the state at the moment the trigger fired, not on the
+        // state left behind by the listener that ran before this one.
+        //
+        // "The first time you fall below half Health, Heal 30% of your Max
+        // Health" is four abilities on one card: three effects gated on a
+        // counter, and an Immediate one that sets the counter. Read the
+        // gates at execution time and the heal fires first, puts you back
+        // above half Health, and the counter's own "below half" gate then
+        // fails -- so the counter never closes and the card heals on every
+        // hit for the rest of the fight. It healed thirty times against
+        // Mr. Moo before this.
+        //
+        // Effects still resolve in priority order and still see each
+        // other's results; it is only the gates that are snapshotted.
+        // Between fights the server reads each gate as its ability comes up instead: Business
+        // Card counts a merchant visit (ability 1) and upgrades at the fifth (ability 2,
+        // "Custom_1 is 5") on that same visit, not the next.
+        if (!_rules.RunPhase && !ListenerGate(ability, card)) return;
+        // Immediate is the current enum spelling of the recovered
+        // priority-500 synchronous path. Ordinary listeners enter their
+        // next-frame/lane queue; Immediate bookkeeping executes inside
+        // the publishing frame and is still protected by the recursion
+        // guard below.
+        if (delayed && ability.Priority != EEffectPriority.Immediate)
+        {
+            _reactionsToAddNextFrame.Add(new DelayedReaction(
+                card, ability, triggerSource, triggerKind, _event));
+            return;
+        }
+        queued ??= new();
+        // Keep equal-priority listeners in the order they were found.
+        int at = queued.Count;
+        if (!_rules.RunPhase && !delayed)
+            while (at > 0 && Rank(queued[at - 1].Ability.Priority) > Rank(ability.Priority)) --at;
+        queued.Insert(at, new QueuedEffect(card, ability, 0));
+    }
+
+    private void ExecuteListeners(List<QueuedEffect> queued, CardInstance? triggerSource, string? triggerKind)
+    {
         // Between fights the server runs each card's abilities in their own order, priority aside
         // (Business Card's upgrade, ability 2, comes before its ability 4 that ranks above it).
-        foreach (var effect in queued.OrderBy(e => _rules.RunPhase ? 0 : Rank(e.Ability.Priority)))
+        foreach (var effect in queued)
         {
             if (effect.Host.State != ECardState.Alive) continue;
             if (!_rules.RunPhase && ReadMirrorGateAtExecution(effect.Ability)
@@ -2537,7 +2899,6 @@ public sealed class CombatEngine
             RefreshAurasIfStale();
             Execute(effect.Ability.Action, effect.Host);
         }
-        foreach (var (card, entry) in quests) AdvanceQuest(card, entry);
     }
 
     /// <summary>A quest entry seen as a listener: only its trigger is read by the matchers.</summary>
@@ -2602,11 +2963,17 @@ public sealed class CombatEngine
 
     private void ProcessDelayedReactions()
     {
-        if (_reactionsToAddNextFrame.Count == 0 && !_reactionLanes.Exists(LaneReady)) return;
-        foreach (var lane in _reactionLanes
-                     .Where(LaneReady)
-                     .OrderBy(lane => Rank(lane.Ability.Priority))
-                     .ToList())
+        // A delivery may enqueue another reaction. Snapshot lane membership
+        // before dequeuing and keep each priority's original lane order.
+        _readyLanes.Clear();
+        foreach (var lane in _reactionLanes)
+        {
+            if (!LaneReady(lane)) continue;
+            var at = _readyLanes.Count;
+            while (at > 0 && Rank(_readyLanes[at - 1].Ability.Priority) > Rank(lane.Ability.Priority)) --at;
+            _readyLanes.Insert(at, lane);
+        }
+        foreach (var lane in _readyLanes)
         {
             var reaction = lane.Pending.Dequeue();
             lane.NextReadyMs = _nowMs + _rules.MulticastDelayMs;
@@ -2678,15 +3045,16 @@ public sealed class CombatEngine
             _reactionsToAddNextFrame.Add(reaction);
             return;
         }
-        var lane = _reactionLanes.FirstOrDefault(candidate =>
-            ReferenceEquals(candidate.Host, reaction.Host)
-            && ReferenceEquals(candidate.Ability, reaction.Ability));
-        if (lane is null)
+        foreach (var lane in _reactionLanes)
         {
-            lane = new ReactionLane(reaction.Host, reaction.Ability);
-            _reactionLanes.Add(lane);
+            if (!ReferenceEquals(lane.Host, reaction.Host) ||
+                !ReferenceEquals(lane.Ability, reaction.Ability)) continue;
+            lane.Pending.Enqueue(reaction);
+            return;
         }
-        lane.Pending.Enqueue(reaction);
+        var created = new ReactionLane(reaction.Host, reaction.Ability);
+        created.Pending.Enqueue(reaction);
+        _reactionLanes.Add(created);
     }
 
     private void Dispatch<TTrigger>(CardInstance? source) where TTrigger : TTriggerBase
@@ -2706,7 +3074,8 @@ public sealed class CombatEngine
         // TTargetCardTriggerSource, which is read from the ambient trigger event.
         // The old walk matched the trigger but supplied no event, so the action
         // silently resolved an empty target list while coverage still looked clean.
-        Notify<TTriggerOnItemUsed>(new TriggerScope
+        if (!AnyoneListensFor(typeof(TTriggerOnItemUsed))) return;
+        NotifyListeners<TTriggerOnItemUsed>(new TriggerScope
         {
             SubjectCard = used,
             SourceCard = used,
@@ -2720,10 +3089,13 @@ public sealed class CombatEngine
     private bool SubjectMatches(TTargetCardBase? subject, CardInstance listener, CardInstance actor)
     {
         if (subject is null) return true;
+        if (_inFight && _rules.SummaryOnly && !_rules.RunPhase && listener.State == ECardState.Alive &&
+            subject is TTargetCardSelf { Conditions: null }) return ReferenceEquals(listener, actor);
         try
         {
-            var targets = subject.GetTargets(Targeting(listener));
-            return targets.Any(t => ReferenceEquals(t, actor));
+            foreach (var candidate in AuraTargets(subject, listener))
+                if (ReferenceEquals(candidate, actor)) return true;
+            return false;
         }
         catch (Exception)
         {
@@ -2810,7 +3182,8 @@ public sealed class CombatEngine
     /// listened for Health changes, and the potion fired for 1 instead of the 201
     /// it hit for live.
     /// </summary>
-    private Dictionary<Type, List<CardInstance>>? _liveTriggers;
+    private readonly record struct Listener(CardInstance Card, TCardAbility Ability, int Ordinal);
+    private Dictionary<Type, List<Listener>>? _liveTriggers;
     private readonly HashSet<Type> _stashTriggers = new();
     private bool _scanListeners;
 
@@ -2824,23 +3197,27 @@ public sealed class CombatEngine
     {
         if (_liveTriggers is null)
         {
-            var types = new Dictionary<Type, List<CardInstance>>();
+            var types = new Dictionary<Type, List<Listener>>();
             _stashTriggers.Clear();
             _scanListeners = _rules.RunPhase;
-            void Include(CardInstance card, TTriggerBase? trigger, bool stored = false)
+            int ordinal = 0;
+            void Include(CardInstance card, TCardAbility? ability, TTriggerBase? trigger, bool stored = false)
             {
                 if (trigger is TTriggerOr group)
                 {
-                    foreach (var child in group.Triggers) Include(card, child, stored);
+                    foreach (var child in group.Triggers) Include(card, ability, child, stored);
                 }
                 else if (trigger is not null)
                 {
                     var type = trigger.GetType();
                     if (stored) _stashTriggers.Add(type);
                     if (!types.TryGetValue(type, out var listeners)) types[type] = listeners = new();
-                    // Preserve board order. Multiple abilities or OR branches
-                    // on this host must not dispatch its entire ability set twice.
-                    if (listeners.Count == 0 || listeners[^1] != card) listeners.Add(card);
+                    // One entry per ability occurrence, even if multiple OR
+                    // branches match the same trigger. Keep their board order.
+                    // Quest boards and the run phase use only the index keys.
+                    if (!_scanListeners && ability is not null &&
+                        (listeners.Count == 0 || listeners[^1].Ordinal != ordinal))
+                        listeners.Add(new Listener(card, ability, ordinal));
                 }
             }
             foreach (var card in PassiveCards())
@@ -2851,9 +3228,12 @@ public sealed class CombatEngine
                 bool stored = !_rules.RunPhase && card.Section == EInventorySection.Stash;
                 foreach (var ability in card.GetActiveAbilities())
                     if (!stored || WorksHere(card, ability.ActiveIn) && ability.WorksIn != EEffectWorksIn.OutOfCombatOnly)
-                        Include(card, ability.Trigger, stored);
+                    {
+                        ordinal++;
+                        Include(card, ability, ability.Trigger, stored);
+                    }
                 if (!stored)
-                    foreach (var entry in card.QuestEntries) Include(card, entry.Trigger);
+                    foreach (var entry in card.QuestEntries) Include(card, null, entry.Trigger);
             }
             _liveTriggers = types;
         }
@@ -2897,6 +3277,13 @@ public sealed class CombatEngine
         where TTrigger : TTriggerBase
     {
         if (!AnyoneListensFor(typeof(TTrigger))) return;
+        NotifyListeners<TTrigger>(scope, delayed);
+    }
+
+    // Keep listener lambdas and their captured scope off the empty-event path.
+    private void NotifyListeners<TTrigger>(TriggerScope scope, bool delayed = true)
+        where TTrigger : TTriggerBase
+    {
         // "When you Slow, slow something" is a legal pair of cards, and so is
         // "when you take damage, take damage", so the recursion is capped.
         //
@@ -2925,25 +3312,26 @@ public sealed class CombatEngine
         _notifyDepth++;
         try
         {
-            IEnumerable<CardInstance> listeners;
             if (_scanListeners)
-            {
-                listeners = scope.Audience is { } side ? AudienceCards(side) : AllCards();
-                if (_stashTriggers.Contains(typeof(TTrigger)))
-                    listeners = scope.Audience is { } audience
-                        ? listeners.Concat(audience.StashInventory.Cards) : PassiveCards();
-            }
+                ScanListeners<TTrigger>(scope, ambientSource, delayed);
             else
             {
-                listeners = _liveTriggers![typeof(TTrigger)];
-                if (scope.Audience is { } side)
-                    listeners = listeners.Where(c => ReferenceEquals(c.Owner, side));
+                // The index is invalidated on transformation, enchantment or
+                // quest completion. Never cache dynamic filters or prerequisites.
+                List<QueuedEffect>? queued = null;
+                var kind = typeof(TTrigger).Name;
+                foreach (var entry in _liveTriggers![typeof(TTrigger)])
+                {
+                    var card = entry.Card;
+                    var ability = entry.Ability;
+                    if (scope.Audience is { } side && !ReferenceEquals(card.Owner, side)) continue;
+                    if (card.State != ECardState.Alive || !WorksHere(card, ability.ActiveIn)
+                        || ability.WorksIn == EEffectWorksIn.OutOfCombatOnly) continue;
+                    if (!MatchesTrigger<TTrigger>(ability.Trigger, card, scope)) continue;
+                    QueueListener(card, ability, ambientSource, kind, delayed, ref queued);
+                }
+                if (queued is not null) ExecuteListeners(queued, ambientSource, kind);
             }
-            RunListeners(listeners,
-                (ability, listener) => MatchesTrigger<TTrigger>(ability.Trigger, listener, scope),
-                scope.SourceCard ?? scope.SubjectCard ?? scope.TargetCard,
-                typeof(TTrigger).Name,
-                delayed);
         }
         finally
         {
@@ -2954,6 +3342,18 @@ public sealed class CombatEngine
         }
     }
 
+    private void ScanListeners<TTrigger>(TriggerScope scope, CardInstance? source, bool delayed)
+        where TTrigger : TTriggerBase
+    {
+        var listeners = scope.Audience is { } side ? AudienceCards(side) : AllCards();
+        if (_stashTriggers.Contains(typeof(TTrigger)))
+            listeners = scope.Audience is { } audience
+                ? listeners.Concat(audience.StashInventory.Cards) : PassiveCards();
+        RunListeners(listeners,
+            (ability, listener) => MatchesTrigger<TTrigger>(ability.Trigger, listener, scope),
+            source, typeof(TTrigger).Name, delayed);
+    }
+
     /// <summary>
     /// The "a card did X to Y" shape, which is most of them: OnCardPerformed
     /// Slow / Haste / Freeze / Burn / Poison / Shield / Heal / Regen / Damage /
@@ -2962,12 +3362,15 @@ public sealed class CombatEngine
     internal void NotifyCardPerformed<TTrigger>(CardInstance actor, CardInstance? affectedCard,
                                                 Combatant? affectedPlayer)
         where TTrigger : TTriggerBase
-        => Notify<TTrigger>(new TriggerScope
+    {
+        if (!AnyoneListensFor(typeof(TTrigger))) return;
+        NotifyListeners<TTrigger>(new TriggerScope
         {
             SubjectCard = actor,
             TargetCard = affectedCard,
             TargetPlayer = affectedPlayer,
         });
+    }
 
     /// <summary>
     /// Every trigger in the shipped assembly derives straight from TTriggerBase
@@ -2978,10 +3381,13 @@ public sealed class CombatEngine
     private readonly record struct TriggerShape(PropertyInfo? Subject, PropertyInfo? Target,
                                                 PropertyInfo? Source);
 
-    private readonly Dictionary<Type, TriggerShape> _triggerShapes = new();
+    // Property metadata belongs to the static trigger type, not a particular
+    // combat session. Keep independent caches on each worker thread.
+    [ThreadStatic] private static Dictionary<Type, TriggerShape>? _triggerShapes;
 
-    private TriggerShape ShapeOf(Type type)
+    private static TriggerShape ShapeOf(Type type)
     {
+        _triggerShapes ??= new();
         if (_triggerShapes.TryGetValue(type, out var known)) return known;
         var shape = new TriggerShape(type.GetProperty("Subject"), type.GetProperty("Target"),
                                      type.GetProperty("Source"));
@@ -3162,10 +3568,20 @@ public sealed class CombatEngine
     private bool PlayerTargetMatches(TTargetPlayerBase target, CardInstance listener,
                                      Combatant affected)
     {
+        if (_inFight && _rules.SummaryOnly && !_rules.RunPhase &&
+            target is TTargetPlayerRelative { Conditions: null } relative &&
+            listener.Owner is Combatant owner && (ReferenceEquals(owner, _player) || ReferenceEquals(owner, _opponent)))
+        {
+            if (relative.TargetMode == ETargetPlayerRelativeTargetMode.Self)
+                return ReferenceEquals(owner, affected);
+            if (relative.TargetMode == ETargetPlayerRelativeTargetMode.Opponent)
+                return ReferenceEquals(EnemyOf(owner), affected);
+        }
         try
         {
-            return target.GetTargets(Targeting(listener))
-                         .Any(player => ReferenceEquals(player, affected));
+            foreach (var player in target.GetTargets(Targeting(listener)))
+                if (ReferenceEquals(player, affected)) return true;
+            return false;
         }
         catch (Exception)
         {
@@ -3194,7 +3610,7 @@ public sealed class CombatEngine
         _aurasStale = true;
         if (!AnyoneListensFor(typeof(TTriggerOnPlayerAttributeChanged))) return;
 
-        Notify<TTriggerOnPlayerAttributeChanged>(new TriggerScope
+        NotifyListeners<TTriggerOnPlayerAttributeChanged>(new TriggerScope
         {
             SubjectPlayer = side,
             SourceCard = source,
@@ -3218,7 +3634,7 @@ public sealed class CombatEngine
     {
         if (before == after) return;
         _aurasStale = true;
-        if (source is not null
+        if (CaptureInteractions && source is not null
             && !(ReferenceEquals(source, card) && type == ECardAttributeType.Ammo))
             RecordCardInteraction("card-attribute", source, card, after - before,
                                   type.ToString());
@@ -3232,7 +3648,7 @@ public sealed class CombatEngine
         // TriggerSource a card whose attribute changed that frame or the one before (110 of
         // those changes made by another card); the rest are later shots of a multicast.
         var owner = OwnerOf(card);
-        Notify<TTriggerOnCardAttributeChanged>(new TriggerScope
+        NotifyListeners<TTriggerOnCardAttributeChanged>(new TriggerScope
         {
             SubjectCard = card,
             SourceCard = source,
@@ -3345,11 +3761,14 @@ public sealed class CombatEngine
         });
     }
 
-    private void TickEnrage()
+    private bool TickEnrage()
     {
-        foreach (var side in new[] { _player, _opponent })
+        bool changed = false;
+        for (var i = 0; i < 2; i++)
         {
+            var side = i == 0 ? _player : _opponent;
             if ((side.GetAttributeValue(EPlayerAttributeType.Enraged) ?? 0) <= 0) continue;
+            changed = true;
 
             var left = side.Extra.GetValueOrDefault(EPlayerAttributeType.EnragedDuration)
                        - _rules.FrameMs;
@@ -3366,6 +3785,7 @@ public sealed class CombatEngine
                                  -(side.GetAttributeValue(EPlayerAttributeType.Enraged) ?? 0), null);
             Notify<TTriggerOnPlayerEnrageEnded>(new TriggerScope { SubjectPlayer = side });
         }
+        return changed;
     }
 
     // ---------------- death, revival, and the end of the fight ----------------
@@ -3380,8 +3800,10 @@ public sealed class CombatEngine
     /// </summary>
     private void AnnounceDeaths(bool protectTarget)
     {
-        foreach (var side in new[] { _player, _opponent })
+        if (_deathAnnounced.Count == 0 && !_player.IsDead && !_opponent.IsDead) return;
+        for (var i = 0; i < 2; i++)
         {
+            var side = i == 0 ? _player : _opponent;
             // A player's own death/revive listener can damage the target too.
             if (protectTarget && ReferenceEquals(side, _opponent) && side.IsDead) side.Health = 1;
             if (!side.IsDead) { _deathAnnounced.Remove(side); continue; }
@@ -3816,7 +4238,7 @@ public sealed class CombatEngine
         if (value is null) return 0f;
         try
         {
-            return value.GetValue(Values(host));
+            return ReadValue(value,host);
         }
         catch (Exception)
         {

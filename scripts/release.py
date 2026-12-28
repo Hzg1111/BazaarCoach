@@ -26,7 +26,7 @@ SOURCE = (*DOCUMENTS, ".gitignore", ".gitattributes", "docs/*.md",
           "src/plugin/*.cs", "src/engine/*.py", "src/engine/cnb_repo.txt",
           "src/engine/install_update.ps1", "src/engine/battle/*.cs",
           "vendor/AlphaBazaar/LICENSE", "vendor/AlphaBazaar/bridge/sandbox/*/*.cs",
-          "tests/engine/*.py", "tests/plugin/*.ps1", "tests/plugin/*.cs", "tests/*.py",
+          "tests/engine/*.py", "tests/plugin/*.ps1", "tests/plugin/*.cs", "tests/*.py", "tests/lab_clocks.ps1",
           ".github/workflows/*.yml", ".github/ISSUE_TEMPLATE/*.yml")
 
 

@@ -6,8 +6,122 @@ using BazaarGameShared.Domain.Core.Types;
 using BazaarGameShared.Domain.Effect;
 using BazaarGameShared.Domain.Entity;
 using BazaarGameShared.Domain.Players;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace BazaarSandbox.Runtime;
+
+// One layer of a card's stats. A read-only template map is shared until the
+// first write. Do not derive from Dictionary: a cast could bypass the write
+// hooks and leave the cached clocks or aura comparison stale.
+public sealed class CardAttributes : IReadOnlyDictionary<ECardAttributeType, int>
+{
+    private static readonly Dictionary<ECardAttributeType, int> Empty = new();
+    private Dictionary<ECardAttributeType, int> _values;
+    private bool _shared;
+    private readonly CardInstance _card;
+    private readonly bool _board;
+    internal int Revision { get; private set; }
+    // A trial runs synchronously on one worker. This counter invalidates its
+    // fast path only; a bump always falls back to an exact layer comparison.
+    [ThreadStatic] internal static long ReadGainChanges;
+
+    internal CardAttributes(CardInstance card, bool board = false, Dictionary<ECardAttributeType, int>? source = null)
+    {
+        _card = card;
+        _board = board;
+        _values = source ?? Empty;
+        _shared = true;
+    }
+
+    public int Count => _values.Count;
+    public IEnumerable<ECardAttributeType> Keys => _values.Keys;
+    public IEnumerable<int> Values => _values.Values;
+    public bool ContainsKey(ECardAttributeType key) => _values.ContainsKey(key);
+    public bool TryGetValue(ECardAttributeType key, out int value) => _values.TryGetValue(key, out value);
+    public int GetValueOrDefault(ECardAttributeType key) => _values.TryGetValue(key, out int value) ? value : 0;
+    public Dictionary<ECardAttributeType,int>.Enumerator GetEnumerator() => _values.GetEnumerator();
+    IEnumerator<KeyValuePair<ECardAttributeType,int>> IEnumerable<KeyValuePair<ECardAttributeType,int>>.GetEnumerator() => GetEnumerator();
+    System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+
+    private void EnsureWritable()
+    {
+        if (!_shared) return;
+        _values = _values.Count == 0 ? new() : new(_values);
+        _shared = false;
+    }
+
+    private void Changed(ECardAttributeType? type)
+    {
+        Revision++;
+        if (_board) _card.MarkStructureChanged();
+        else if (ReferenceEquals(this, _card.CombatGains) &&
+                 (type is null || _card.InputMask.MightRead((int)type.Value))) ReadGainChanges++;
+    }
+
+    private bool TracksSize => ReferenceEquals(this, _card.CombatGains);
+
+    public int this[ECardAttributeType key]
+    {
+        get => _values[key];
+        set
+        {
+            EnsureWritable();
+            ref int stored = ref CollectionsMarshal.GetValueRefOrAddDefault(_values, key, out bool present);
+            if (present && stored == value) return;
+            _card.Clocks.Add(key, unchecked(value - stored), present ? 0 : 1);
+            stored = value;
+            if (key == ECardAttributeType.Tiny && TracksSize) CardInstance.TargetGeneration++;
+            Changed(key);
+        }
+    }
+
+    public bool Remove(ECardAttributeType key)
+    {
+        if (_values.Count == 0) return false;
+        EnsureWritable();
+        if (!_values.Remove(key, out int before)) return false;
+        _card.Clocks.Add(key, unchecked(-before), -1);
+        if (key == ECardAttributeType.Tiny && TracksSize) CardInstance.TargetGeneration++;
+        Changed(key);
+        return true;
+    }
+
+    public void Clear()
+    {
+        if (_values.Count == 0) return;
+        if (TracksSize && _values.ContainsKey(ECardAttributeType.Tiny)) CardInstance.TargetGeneration++;
+        foreach (var (key, value) in _values) _card.Clocks.Add(key, unchecked(-value), -1);
+        if (_shared) _values = Empty;
+        else _values.Clear();
+        Changed(null);
+    }
+}
+
+// These six attributes are read at every clock step of every active item.
+// Sum updates are exact modulo Int32, the same as summing four layers on read.
+// Only CooldownMax distinguishes no value from a present zero. A quest can
+// replace a printed attribute, so quest cards use the normal dynamic resolver.
+internal struct CardClocks
+{
+    internal int Cooldown, CooldownLayers, Flat, Percent, Haste, Slow, Freeze;
+
+    internal void Add(ECardAttributeType key, int delta, int layers)
+    {
+        unchecked
+        {
+            switch (key)
+            {
+                case ECardAttributeType.CooldownMax: Cooldown += delta; CooldownLayers += layers; break;
+                case ECardAttributeType.FlatCooldownReduction: Flat += delta; break;
+                case ECardAttributeType.PercentCooldownReduction: Percent += delta; break;
+                case ECardAttributeType.Haste: Haste += delta; break;
+                case ECardAttributeType.Slow: Slow += delta; break;
+                case ECardAttributeType.Freeze: Freeze += delta; break;
+            }
+        }
+    }
+}
 
 /// <summary>
 /// One card sitting in a combatant's hand.
@@ -24,13 +138,31 @@ public sealed class CardInstance : ICard, ISocketable, IEnchantable
     private readonly InstanceId _instanceId = new($"sbx_{Interlocked.Increment(ref _nextId)}");
 
     /// <summary>Tier attributes merged cumulatively, plus the enchantment overlay.</summary>
-    public Dictionary<ECardAttributeType, int> BaseAttributes { get; }
+    public CardAttributes BaseAttributes { get; }
+    internal CardClocks Clocks;
+    internal FoldMask InputMask;
+    private TierResolver.Definition _definition;
+    // CombatEngine runs one fight synchronously on one worker. Keep cache
+    // invalidation on that worker rather than contending with other fights.
+    [ThreadStatic] internal static long TargetGeneration;
+    internal int OnBoardRevision { get; private set; }
+    internal int StructuralRevision { get; private set; }
+    internal void MarkStructureChanged()
+    {
+        StructuralRevision++;
+        MarkBoardChanged();
+    }
+    internal void MarkBoardChanged()
+    {
+        OnBoardRevision++;
+        TargetGeneration++;
+    }
 
     /// <summary>Per-tick aura contributions, rebuilt from scratch every frame.</summary>
-    public Dictionary<ECardAttributeType, int> AuraAttributes { get; } = new();
+    public CardAttributes AuraAttributes { get; }
 
     /// <summary>Permanent in-combat gains (e.g. "this gains 10 Damage" on trigger).</summary>
-    public Dictionary<ECardAttributeType, int> CombatGains { get; } = new();
+    public CardAttributes CombatGains { get; }
 
     /// <summary>
     /// Pre-combat tuning, set from the board spec or the editor. Deliberately a
@@ -41,7 +173,7 @@ public sealed class CardInstance : ICard, ISocketable, IEnchantable
     /// stacks on top. Set +b on Shield and +a on the damage and the strike lands
     /// for Shield + b + a, which is the arithmetic the game performs.
     /// </summary>
-    public Dictionary<ECardAttributeType, int> Deltas { get; } = new();
+    public CardAttributes Deltas { get; }
 
     /// <summary>
     /// Any card, not just an item. Skills carry the same Tiers / Abilities /
@@ -67,9 +199,19 @@ public sealed class CardInstance : ICard, ISocketable, IEnchantable
 
     /// <summary>Milliseconds of cooldown accumulated toward the next use.</summary>
     public int CooldownProgressMs;
-    public int Ammo;
+    private int _ammo;
+    private bool _hasAmmo;
+    public int Ammo
+    {
+        get => _ammo;
+        set { if (_ammo != value) { _ammo = value; MarkBoardChanged(); } }
+    }
     public int FireCount;
-    public bool HasAmmoAttribute;
+    public bool HasAmmoAttribute
+    {
+        get => _hasAmmo;
+        set { if (_hasAmmo != value) { _hasAmmo = value; MarkBoardChanged(); } }
+    }
 
     public CardInstance(TCardBase template, ETier tier, EEnchantmentType? enchantment,
                         EContainerSocketId socket,
@@ -81,21 +223,18 @@ public sealed class CardInstance : ICard, ISocketable, IEnchantable
         LeftSocketId = socket;
         Section = section;
         State = ECardState.Alive;
-        BaseAttributes = TierResolver.Resolve(template, tier, enchantment);
-
-        BaseTags = new HashSet<ECardTag>(template.Tags);
-        BaseHiddenTags = new HashSet<EHiddenTag>(template.HiddenTags);
-        if (enchantment is { } e && template is TCardItem { Enchantments: { } map }
-            && map.TryGetValue(e, out var enchant))
-        {
-            foreach (var t in enchant.Tags) BaseTags.Add(t);
-            foreach (var t in enchant.HiddenTags) BaseHiddenTags.Add(t);
-        }
+        _definition = TierResolver.GetDefinition(template, tier, enchantment);
+        Clocks = _definition.InitialClocks;
+        BaseAttributes = new(this, board: true, source: _definition.Attributes);
+        Deltas = new(this, board: true);
+        CombatGains = new(this);
+        AuraAttributes = new(this);
+        BaseTags = new HashSet<ECardTag>(_definition.Tags);
+        BaseHiddenTags = new HashSet<EHiddenTag>(_definition.HiddenTags);
         Tags = new HashSet<ECardTag>(BaseTags);
         HiddenTags = new HashSet<EHiddenTag>(BaseHiddenTags);
 
-        HasAmmoAttribute = BaseAttributes.ContainsKey(ECardAttributeType.AmmoMax);
-        Ammo = BaseAttributes.GetValueOrDefault(ECardAttributeType.AmmoMax);
+        _hasAmmo = BaseAttributes.TryGetValue(ECardAttributeType.AmmoMax, out _ammo);
 
         if (template is TCardItem { Quests: { Count: > 0 } quests })
         {
@@ -145,6 +284,7 @@ public sealed class CardInstance : ICard, ISocketable, IEnchantable
     public void Override(ECardAttributeType type, int value)
     {
         BaseAttributes[type] = value;
+        if (!_overrides.ContainsKey(type)) MarkStructureChanged();
         _overrides[type] = value;
         Deltas.Remove(type);
         ResyncAmmo();
@@ -188,22 +328,18 @@ public sealed class CardInstance : ICard, ISocketable, IEnchantable
     {
         if (Enchantment == enchantment) return;
         Enchantment = enchantment;
+        MarkStructureChanged();
+        _definition = TierResolver.GetDefinition(Template, Tier, enchantment);
 
         BaseAttributes.Clear();
-        foreach (var (key, value) in TierResolver.Resolve(Template, Tier, enchantment))
+        foreach (var (key, value) in _definition.Attributes)
             BaseAttributes[key] = value;
         foreach (var (key, value) in _overrides) BaseAttributes[key] = value;
 
         BaseTags.Clear();
-        foreach (var tag in Template.Tags) BaseTags.Add(tag);
+        foreach (var tag in _definition.Tags) BaseTags.Add(tag);
         BaseHiddenTags.Clear();
-        foreach (var tag in Template.HiddenTags) BaseHiddenTags.Add(tag);
-        if (enchantment is { } e && Template is TCardItem { Enchantments: { } map }
-            && map.TryGetValue(e, out var enchant))
-        {
-            foreach (var tag in enchant.Tags) BaseTags.Add(tag);
-            foreach (var tag in enchant.HiddenTags) BaseHiddenTags.Add(tag);
-        }
+        foreach (var tag in _definition.HiddenTags) BaseHiddenTags.Add(tag);
         ResetTagsToBase();
         ResyncAmmo();
     }
@@ -262,6 +398,19 @@ public sealed class CardInstance : ICard, ISocketable, IEnchantable
 
     public void ResetTagsToBase()
     {
+        if (_questCounters is null && CombatTags.Count == 0 && CombatHiddenTags.Count == 0)
+        {
+            if (ResetSet(Tags, BaseTags) | ResetSet(HiddenTags, BaseHiddenTags)) MarkBoardChanged();
+            return;
+        }
+        // Reapply quest and action tags in order. Read completion at the
+        // original point in the reset rather than freezing it at construction.
+        Span<ECardTag> previous = Tags.Count <= 128 ? stackalloc ECardTag[Tags.Count] : new ECardTag[Tags.Count];
+        Span<EHiddenTag> hidden = HiddenTags.Count <= 128 ? stackalloc EHiddenTag[HiddenTags.Count] : new EHiddenTag[HiddenTags.Count];
+        int i = 0;
+        foreach (var tag in Tags) previous[i++] = tag;
+        i = 0;
+        foreach (var tag in HiddenTags) hidden[i++] = tag;
         Tags.Clear();
         foreach (var tag in BaseTags) Tags.Add(tag);
         foreach (var reward in CompletedQuestRewards())
@@ -272,6 +421,33 @@ public sealed class CardInstance : ICard, ISocketable, IEnchantable
         foreach (var reward in CompletedQuestRewards())
             foreach (var tag in reward.HiddenTags) HiddenTags.Add(tag);
         foreach (var tag in CombatHiddenTags) HiddenTags.Add(tag);
+        if (!Matches(Tags, previous) || !Matches(HiddenTags, hidden)) MarkBoardChanged();
+    }
+
+    private static bool ResetSet<T>(HashSet<T> actual, HashSet<T> basis) where T : struct
+    {
+        if (actual.Count == basis.Count)
+        {
+            if (actual.Count == 0) return false;
+            var present = actual.GetEnumerator();
+            var wanted = basis.GetEnumerator();
+            while (present.MoveNext() && wanted.MoveNext())
+                if (!EqualityComparer<T>.Default.Equals(present.Current, wanted.Current)) goto Reset;
+            return false;
+        }
+        Reset:
+        actual.Clear();
+        foreach (var tag in basis) actual.Add(tag);
+        return true;
+    }
+
+    private static bool Matches<T>(HashSet<T> actual, ReadOnlySpan<T> previous) where T : struct
+    {
+        if (actual.Count != previous.Length) return false;
+        int i = 0;
+        foreach (var tag in actual)
+            if (!EqualityComparer<T>.Default.Equals(tag, previous[i++])) return false;
+        return true;
     }
 
     // ---- ICard ----
@@ -289,10 +465,30 @@ public sealed class CardInstance : ICard, ISocketable, IEnchantable
                           + CombatGains.GetValueOrDefault(ECardAttributeType.Tiny) > 0;
     public HashSet<ECardTag> Tags { get; }
     public ECardType Type => Template.Type;
-    public IPlayer? Owner { get; set; }
-    public EContainerSocketId? LeftSocketId { get; set; }
-    public EInventorySection? Section { get; set; }
-    public ECardState State { get; set; }
+    private IPlayer? _owner;
+    private EContainerSocketId? _leftSocketId;
+    private EInventorySection? _section;
+    private ECardState _state;
+    public IPlayer? Owner
+    {
+        get => _owner;
+        set { if (!ReferenceEquals(_owner, value)) { _owner = value; MarkStructureChanged(); } }
+    }
+    public EContainerSocketId? LeftSocketId
+    {
+        get => _leftSocketId;
+        set { if (_leftSocketId != value) { _leftSocketId = value; MarkStructureChanged(); } }
+    }
+    public EInventorySection? Section
+    {
+        get => _section;
+        set { if (_section != value) { _section = value; MarkStructureChanged(); } }
+    }
+    public ECardState State
+    {
+        get => _state;
+        set { if (_state != value) { _state = value; MarkBoardChanged(); } }
+    }
 
     public InstanceId GetInstanceId() => _instanceId;
     public ITCard GetTemplate() => Template;
@@ -300,12 +496,37 @@ public sealed class CardInstance : ICard, ISocketable, IEnchantable
 
     public ETier GetNextTier() => Tier == ETier.Legendary ? ETier.Legendary : Tier + 1;
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public int? GetAttributeValue(ECardAttributeType type)
     {
-        FoldReads.Current?.Read(this, type);
+        // Aura dependency tracing must observe both the cooldown and the
+        // reductions it reads. Quests can replace the printed value outright.
+        if (_questCounters is null && FoldReads.Current is null)
+        {
+            switch (type)
+            {
+                case ECardAttributeType.Haste: return Clocks.Haste;
+                case ECardAttributeType.Slow: return Clocks.Slow;
+                case ECardAttributeType.Freeze: return Clocks.Freeze;
+                case ECardAttributeType.FlatCooldownReduction: return Clocks.Flat;
+                case ECardAttributeType.PercentCooldownReduction: return Clocks.Percent;
+                case ECardAttributeType.CooldownMax:
+                    if (Clocks.CooldownLayers == 0) return null;
+                    return Clocks.Cooldown > 0 ? ReducedCooldown(Clocks.Cooldown, Clocks.Flat, Clocks.Percent)
+                                               : Clocks.Cooldown;
+            }
+        }
+        return ResolveAttribute(type);
+    }
+
+    private int? ResolveAttribute(ECardAttributeType type)
+    {
         // Ammo is live state rather than a static attribute.
         if (type == ECardAttributeType.Ammo)
+        {
+            FoldReads.Current?.Read(this, type);
             return HasAmmoAttribute ? Ammo : null;
+        }
 
         // The game's CooldownMax is the cooldown the card runs on: its updates move
         // CooldownMax in the same frame as FlatCooldownReduction (Multitool 4000 ->
@@ -314,12 +535,18 @@ public sealed class CardInstance : ICard, ISocketable, IEnchantable
         // 1000, so live it never touches a 1-second Atomic Clock and stops taking
         // Multitool down at 1000; read printed, it ran Multitool to the 50ms floor.
         if (type == ECardAttributeType.CooldownMax)
-            return PrintedCooldown is > 0 and var printed ? ReduceCooldown(printed) : PrintedCooldown;
+        {
+            var cooldown = PrintedCooldown;
+            return cooldown is > 0 and var printed ? ReduceCooldown(printed) : cooldown;
+        }
         if (type == ECardAttributeType.TempoCost)
-            return PrintedTempoCost is > 0 and var cost
+        {
+            var tempo = PrintedTempoCost;
+            return tempo is > 0 and var cost
                 ? ReducedTempoCost(cost, Layered(ECardAttributeType.FlatTempoCostReduction) ?? 0,
                                    Layered(ECardAttributeType.PercentTempoCostReduction) ?? 0)
-                : PrintedTempoCost;
+                : tempo;
+        }
         return Layered(type);
     }
 
@@ -344,7 +571,9 @@ public sealed class CardInstance : ICard, ISocketable, IEnchantable
     /// CooldownMax before flat and percent reduction: the printed value plus any
     /// override or nudge. The engine runs cards off this, not the game's reduced value.
     /// </summary>
-    public int? PrintedCooldown => Layered(ECardAttributeType.CooldownMax);
+    public int? PrintedCooldown => _questCounters is null && FoldReads.Current is null
+        ? Clocks.CooldownLayers > 0 ? Clocks.Cooldown : null
+        : Layered(ECardAttributeType.CooldownMax);
 
     /// <summary>
     /// Reduction never takes a cooldown under a second. No card prints less, the live
@@ -444,7 +673,12 @@ public sealed class CardInstance : ICard, ISocketable, IEnchantable
         return value.HasValue;
     }
 
+    // Definitions include the exact ordered tier and enchantment entries.
+    // Quest overlays stay live, since a trigger can complete a quest mid-fight.
     public IEnumerable<TCardAbility> GetActiveAbilities()
+        => _questCounters is null ? _definition.Abilities : QuestAbilities();
+
+    private IEnumerable<TCardAbility> QuestAbilities()
     {
         if (!Tiered.Tiers.TryGetValue(Tier, out var tierData)) yield break;
         foreach (var id in tierData.AbilityIds)
@@ -465,6 +699,9 @@ public sealed class CardInstance : ICard, ISocketable, IEnchantable
     }
 
     public IEnumerable<TCardAura> GetActiveAuras()
+        => _questCounters is null ? _definition.Auras : QuestAuras();
+
+    private IEnumerable<TCardAura> QuestAuras()
     {
         if (!Tiered.Tiers.TryGetValue(Tier, out var tierData)) yield break;
         foreach (var id in tierData.AuraIds)
@@ -490,9 +727,45 @@ public sealed class CardInstance : ICard, ISocketable, IEnchantable
     }
 
     /// <summary>A card with no cooldown never fires on its own; it is passive.</summary>
-    public bool IsPassive => (PrintedCooldown ?? 0) <= 0;
+    public bool IsPassive => _questCounters is null && FoldReads.Current is null
+        ? Clocks.Cooldown <= 0
+        : (PrintedCooldown ?? 0) <= 0;
 
     public override string ToString() => $"{Name}[{Tier}]";
+}
+
+// Every fight owns its cards and heroes, including their read masks. The
+// masks are scoped to one pass and never shared through template definitions.
+// Preserve first-read order in FoldReads and keep an explicit overflow path
+// for game updates that introduce enum values outside the two masks.
+internal struct FoldMask
+{
+    private FoldReads? _owner;
+    private int _pass;
+    private ulong _low, _high;
+
+    // Cards never change owner between aura reads in a score-only trial.
+    // A stale pass can leave extra bits, which only force a full comparison.
+    // Large or negative enum IDs use the conservative path.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal readonly bool MightRead(int index) =>
+        (uint)index >= 128 || (((index < 64 ? _low : _high) >> (index & 63)) & 1UL) != 0;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool Add(FoldReads owner, int pass, int index)
+    {
+        if (_pass != pass || !ReferenceEquals(_owner, owner))
+        {
+            _owner = owner;
+            _pass = pass;
+            _low = _high = 0;
+        }
+        ref ulong word = ref (index < 64 ? ref _low : ref _high);
+        ulong bit = 1UL << (index & 63);
+        if ((word & bit) != 0) return false;
+        word |= bit;
+        return true;
+    }
 }
 
 /// <summary>
@@ -503,26 +776,42 @@ internal sealed class FoldReads
 {
     [ThreadStatic] internal static FoldReads? Current;
 
-    private readonly HashSet<(CardInstance, ECardAttributeType)> _seenCards = new();
-    private readonly HashSet<(Combatant, EPlayerAttributeType)> _seenHeroes = new();
+    private int _pass;
+    private HashSet<(CardInstance, ECardAttributeType)>? _otherCards;
+    private HashSet<(Combatant, EPlayerAttributeType)>? _otherHeroes;
     internal readonly List<(CardInstance Card, ECardAttributeType Type)> Cards = new();
+    internal ECardAttributeType? PositiveClock;
+    internal readonly List<(CardInstance Card, ECardAttributeType Type, bool On)> ClockTests = new();
     internal readonly List<(Combatant Side, EPlayerAttributeType Type)> Heroes = new();
 
     internal void Clear()
     {
-        _seenCards.Clear();
-        _seenHeroes.Clear();
+        _pass++;
+        _otherCards?.Clear();
+        _otherHeroes?.Clear();
         Cards.Clear();
+        ClockTests.Clear();
         Heroes.Clear();
     }
 
     internal void Read(CardInstance card, ECardAttributeType type)
     {
-        if (_seenCards.Add((card, type))) Cards.Add((card, type));
+        // This selector tests the sign of a pure combat countdown. A raw
+        // read elsewhere still enters Cards and imposes the original rule.
+        if (PositiveClock == type && card.QuestEntries.Count == 0 &&
+            !card.BaseAttributes.ContainsKey(type) && !card.Deltas.ContainsKey(type) &&
+            !card.AuraAttributes.ContainsKey(type) && !card.Overrides.ContainsKey(type))
+        {
+            ClockTests.Add((card,type,card.CombatGains.GetValueOrDefault(type)>0));
+            return;
+        }
+        if ((uint)type < 128 ? card.InputMask.Add(this, _pass, (int)type)
+                             : (_otherCards ??= new()).Add((card, type))) Cards.Add((card, type));
     }
 
     internal void Read(Combatant side, EPlayerAttributeType type)
     {
-        if (_seenHeroes.Add((side, type))) Heroes.Add((side, type));
+        if ((uint)type < 128 ? side.InputMask.Add(this, _pass, (int)type)
+                             : (_otherHeroes ??= new()).Add((side, type))) Heroes.Add((side, type));
     }
 }

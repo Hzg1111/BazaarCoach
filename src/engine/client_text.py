@@ -1,5 +1,4 @@
 """Resolve card text exclusively from the installed client's two databases."""
-import json
 import sqlite3
 from contextlib import closing
 from functools import lru_cache
@@ -20,7 +19,7 @@ def _translations():
 
 
 def record(card):
-    """Return a fresh client template only for an exact ID and type match."""
+    """Within one simulation, callers only read the shared template."""
     if not isinstance(card, dict):
         return {}
     key, kind = card.get("template"), card.get("type")
@@ -28,15 +27,10 @@ def record(card):
         return {}
     key = key.lower()
     try:
-        with card_stats._LOCK:
-            db = card_stats._database()
-            if db is None:
-                return {}
-            row = db.execute("SELECT Data FROM cards WHERE Id = ?", (key,)).fetchone()
-        data = json.loads(row[0]) if row else {}
+        data = card_stats._record(key)
         if isinstance(data, dict) and data.get("Id") == key and data.get("Type") == kind:
             return data
-    except (sqlite3.Error, ValueError, TypeError):
+    except (sqlite3.Error, ValueError, TypeError, AttributeError):
         pass
     return {}
 

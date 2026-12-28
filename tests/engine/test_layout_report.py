@@ -66,6 +66,30 @@ class LayoutReport(unittest.TestCase):
                                    dict(cached, comparison=rerun, damage=dict(hp=150)))
         self.assertEqual([r["layout"] for r in adjusted["rows"]], [original, move, swap])
 
+    def test_final_slots_keep_template_but_not_instance_identifiers(self):
+        uid = "abcdef01-2345-4678-9123-456789abcdef"
+        for card in self.cards:
+            if card["name"] == "食人鱼":
+                card["template"] = uid.upper()
+        self.names, self.items = simulation._board_items(dict(cards=self.cards), self.boards)
+        info, result = self.formation()
+        swap = bridge._summary(info, result)["rows"][2]["layout"]
+        final = {c["to"]: c for c in swap if c["to"] >= 0}
+        self.assertEqual((final[2]["template"], final[3]["template"]), (uid, uid))
+        self.assertNotEqual(final[2]["id"], final[3]["id"])
+        self.assertNotIn("template", final[5])
+        self.assertNotIn("bench", json.dumps(swap))
+        self.assertNotIn("second", json.dumps(swap))
+
+    def test_bad_template_falls_back_to_text(self):
+        for invalid in (None, "bad/path", "00000000-0000-0000-0000-000000000000", 42):
+            self.cards[0]["template"] = invalid
+            self.names, self.items = simulation._board_items(dict(cards=self.cards), self.boards)
+            info, result = self.formation()
+            swap = bridge._summary(info, result)["rows"][2]["layout"]
+            self.assertNotIn("template", swap[-1])
+            self.assertEqual((swap[-1]["name"], swap[-1]["to"]), ("食人鱼", 2))
+
     def test_pve_uses_verified_recommendation_only(self):
         def pick(i):
             return dict(id=i, board=f"board{i}", wins=i+1, win_pct=25*(i+1))

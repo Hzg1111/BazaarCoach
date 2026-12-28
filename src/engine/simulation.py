@@ -4,6 +4,7 @@ import math
 import time
 
 import battle_engine
+import card_stats
 import client_text
 import hero_hp
 import lineup_compare
@@ -50,7 +51,7 @@ def _families(state, boards, outputs=None):
     """Count item combinations separately from layouts, even with duplicate copies."""
     if outputs is None:
         outputs = placements.output_ids(state)
-    templates = {c["id"]:c.get("template") or c.get("name") or c["id"]
+    templates = {c["id"]: placements.copy_signature(c)
                  for c in state["cards"] if c.get("type") == "Item" and c.get("id")}
     def signature(keys):
         return tuple(sorted(templates[k] for k in keys))
@@ -93,7 +94,7 @@ def _summary(row, baseline, label):
                 sandstorms=row["storm"], unsupported=row["unsupported"])
 
 
-def _report(enemy, rows, labels):
+def _report(enemy, rows, labels, *, seeking=False, missed=()):
     base = rows[0]
     tested = [_summary(row, base["outcomes"], labels[row["layout"]]) for row in rows]
     # Incomplete effects and exceptions are never allowed to win by omission.
@@ -121,6 +122,13 @@ def _report(enemy, rows, labels):
             code, reason = "uncertain", "有更高点估计，样本不足以确定换位收益"
         else:
             code, reason = "original", "未发现复测胜率更高的站位"
+        if seeking and (0 in missed or base["outcomes"].count("W") < len(base["outcomes"])):
+            perfect = [r for r in verified if r["wins"] == len(base["outcomes"]) and r["id"] not in missed]
+            if perfect:
+                choice = min(perfect, key=lambda r: (r["seconds"], r["id"]))
+                recommendation = choice["id"]
+                if not passes(choice):
+                    code, reason = "uncertain", "找到样本全胜候选，提升幅度仍待验证"
     # Never feed this value back into Build(): that would apply the same aura twice.
     return dict(index=enemy["index"], name=enemy.get("zh") or enemy["name"], results=tested,
                 preset_hp=enemy["hp"], hp=base.get("opening_hp", 0),
@@ -140,6 +148,12 @@ def _board_items(state, layouts):
         items[card["id"]] = dict(id=i, name=name, width=placements._width(card),
                                  source=placements._slot(card), tier=card.get("tier"),
                                  enchant=card.get("enchant"))
+        # Artwork uses the shared template. Keep the report-local id separate
+        # so two copies of one item can occupy different sockets.
+        template = card.get("template")
+        if (isinstance(template, str) and card_stats._GUID.fullmatch(template)
+                and template != "00000000-0000-0000-0000-000000000000"):
+            items[card["id"]]["template"] = template.lower()
     names = {k: v["name"] for k,v in items.items()}
     counts = Counter(names.values())
     for c in cards:
@@ -203,9 +217,10 @@ def _weapon_counts(state, boards):
     return [sum(key in weapons for key, _ in board) for board in boards]
 
 
+@card_stats.report_records()
 def simulate(state, *, limit=24, samples=16, seed=41813, timeout=80,
              formation_review=False, current=None, target_hp=None, timeline=False,
-             cache=None, retain_packet=False, full_probe=False, probe_seed=None):
+             cache=None, retain_packet=False, full_probe=False, probe_seed=None, retry=None):
     if target_hp is not None and (not formation_review or type(target_hp) is not int
                                   or not 100 <= target_hp <= hero_hp.MAX_TARGET):
         raise ValueError("靶血仅用于站位优化，范围为 100 到 100000")
@@ -214,7 +229,7 @@ def simulate(state, *, limit=24, samples=16, seed=41813, timeout=80,
     start = time.monotonic()
     pool = opponents.choose(state, limit=3)
     enemies = [e for e in pool["enemies"] if not e["unknown"]]
-    search = placements.generate(state, limit=limit, enemies=enemies)
+    search = placements.generate(state, limit=limit, enemies=enemies, **({"retry": retry} if retry else {}))
     boards = search["layouts"]
     if not boards:
         raise ValueError("；".join(search["warnings"]) or "无可行站位")
@@ -234,8 +249,14 @@ def simulate(state, *, limit=24, samples=16, seed=41813, timeout=80,
             card = by_id[selected[enemy["index"]-1]]
             enemy["zh"] = client_text.lookup(card).get("name")
         enemies.sort(key=lambda e: e["index"] != 3)
+    targets = list(range(len(enemies)))
+    if retry and not formation_review:
+        targets = [i for i, e in enumerate(enemies) if e["index"] == retry["index"]]
+        if len(targets) != 1:
+            raise ValueError("选中的野怪已变化")
     names, items_by_id = _board_items(state, boards)
     families = _families(state, boards, search.get("outputs"))
+    peers = search.get("peers") if len(boards) == len(search["layouts"]) else None
     labels = [" ".join(f"{pos}·{names[k]}" for k, pos in board) or "空场" for board in boards]
     # Only the formation report needs a neutral target. Avoid benchmarking
     # every PvE encounter or testing cards that the player does not own.
@@ -271,7 +292,7 @@ def simulate(state, *, limit=24, samples=16, seed=41813, timeout=80,
         if cache is None and not full_probe:
             cache = reference_probe.ReferenceCache()
         def references(indices):
-            pairs = [(i, e) for e in range(len(enemies)) for i in indices]
+            pairs = [(i, e) for e in targets for i in indices]
             batch = dict(pairs=pairs, samples=probe, seed=initial_seed)
             rows = run(batch) if cache is None else cache.fetch(batch, boards, run)
             if any(r["unsupported"] or r["errors"] for r in rows):
@@ -296,27 +317,45 @@ def simulate(state, *, limit=24, samples=16, seed=41813, timeout=80,
             def bound(first, costs):
                 return reference_probe.profile_bound(references, first, costs, boards, families, weapons, probe)
             def preview(trials, formations):
-                if full_probe:
+                if full_probe or peers:
                     return references(range(len(boards)))
                 return reference_probe.screen(references, trials, formations, boards,
                                               families, weapons, probe)
             compare = lineup_compare.compare(training, labels, enemies, samples, probe, seed,
                                              preview, weapons, boards, names, packet=packet,
                                              probe_seed=initial_seed,
-                                             bound=None if full_probe else (choose, bound),
+                                             bound=None if full_probe or peers else (choose, bound),
                                              timeline=timeline, profile_hp=estimate["hp"] if auto else None,
+                                             peers=peers, seeking=bool(retry),
                                              families=families)
         else:
             grouped = defaultdict(list)
             for r in references(range(len(boards))):
                 grouped[r["enemy"]].append(r)
-            finals = [(li,i) for i in range(len(enemies)) for li in _finalists(grouped[i], boards, families)]
+            finals = []
+            for i in targets:
+                selected = _finalists(grouped[i], boards, families)
+                if retry:
+                    # An undefeated option need not be among the fastest. Give
+                    # every such probe a chance before the independent holdout.
+                    unbeaten = [r for r in grouped[i] if lineup_compare.valid(r)
+                                and r["outcomes"] == "W" * probe]
+                    if unbeaten:
+                        contenders = run(dict(pairs=[(r["layout"], i) for r in unbeaten],
+                                              samples=16, seed=seed+probe*7919))
+                        ranked = sorted((r for r in contenders if lineup_compare.valid(r)
+                                         and r["outcomes"] == "W"*16), key=_rank, reverse=True)
+                        selected.extend(lineup_compare.diverse([r["layout"] for r in ranked], families, 8))
+                finals.extend((li, i) for li in lineup_compare.include_copies(selected, peers))
             validation = run(dict(pairs=finals, samples=samples, seed=seed+1013904223))
     reports = []
     if not formation_review:
-        for i, enemy in enumerate(enemies):
+        for i in targets:
+            enemy = enemies[i]
             items = [r for r in validation if r["enemy"] == i]
-            report = _report(enemy, items, labels)
+            missed = {li for li, board in enumerate(boards)
+                      if retry and tuple(sorted(map(tuple, board))) in retry.get("missed", ())}
+            report = _report(enemy, items, labels, seeking=bool(retry), missed=missed)
             reports.append(report)
             if any("error" in row or row["unsupported"] for row in report["results"]):
                 warnings.append("部分复测结果受未覆盖机制影响")
@@ -327,6 +366,8 @@ def simulate(state, *, limit=24, samples=16, seed=41813, timeout=80,
                 probe=probe, samples=samples, seed=seed, damage=estimate, comparison=compare,
                 reports=reports, warnings=list(dict.fromkeys(warnings)),
                 elapsed=round(time.monotonic()-start, 3))
-    if retain_packet and formation_review and timeline:
-        result["_packet"] = packet
+    if retain_packet:
+        result["_boards"] = boards
+        if formation_review and timeline:
+            result["_packet"] = packet
     return result

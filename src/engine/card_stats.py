@@ -2,6 +2,8 @@
 import json
 import re
 import sqlite3
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 from pathlib import Path
 from threading import Lock
@@ -24,6 +26,17 @@ _FIELDS = frozenset("""
     PercentSlowReduction PercentFreezeReduction DestroyImmunity CooldownDisabled
 """.split())
 _LOCK = Lock()
+_REPORT = ContextVar("report_records", default=None)
+
+
+@contextmanager
+def report_records():
+    """Decoded immutable definitions are shared only within one report."""
+    token = _REPORT.set({})
+    try:
+        yield
+    finally:
+        _REPORT.reset(token)
 
 
 @lru_cache(maxsize=1)
@@ -45,6 +58,9 @@ def _record(template, *, monster=False):
     if not isinstance(template, str) or not _GUID.fullmatch(template):
         return {}
     key = template.lower()
+    cache = _REPORT.get()
+    if cache is not None and (key, monster) in cache:
+        return cache[key, monster]
     sql = "SELECT Data FROM monsters WHERE Id=?" if monster else "SELECT Data FROM cards WHERE Id=?"
     with _LOCK:
         db = _database()
@@ -52,4 +68,8 @@ def _record(template, *, monster=False):
             return {}
         row = db.execute(sql, (key,)).fetchone()
     record = json.loads(row[0]) if row else {}
-    return record if record.get("Id") == key else {}
+    if record.get("Id") != key:
+        return {}
+    if cache is not None:
+        cache[key, monster] = record
+    return record

@@ -5,6 +5,27 @@ using System.Collections.Generic;
 using System.Linq;
 namespace UnityEngine {
  public class Object { public static void DontDestroyOnLoad(Object o){} public static void Destroy(Object o){} }
+ public class Texture:Object {public int width=60,height=90;}
+ public enum RenderTextureFormat { RGB111110Float, RGB565 }
+ public class RenderTexture:Texture {
+    public static RenderTexture active;
+    public static int Live;
+    public Texture Source;
+    public RenderTextureFormat format;
+    private bool created;
+    public RenderTexture(int w,int h,int depth,RenderTextureFormat f){width=w;height=h;format=f;}
+    public bool Create(){created=true;Live++;return true;}
+    public bool IsCreated()=>created;
+    public void Release(){if(created)Live--;created=false;}
+ }
+ public static class Graphics {
+    public static int Blits;
+    public static void Blit(Texture t,RenderTexture output){RenderTexture.active=output;output.Source=t;Blits++;}
+ }
+ public static class SystemInfo {
+    public static bool Float=true, Packed=true;
+    public static bool SupportsRenderTextureFormat(RenderTextureFormat f)=>f==RenderTextureFormat.RGB111110Float?Float:Packed;
+ }
  public class Component:Object {public GameObject gameObject; public Transform transform=>gameObject.transform; }
  public class GameObject:Object {
     public bool activeSelf=true; public bool activeInHierarchy=>activeSelf && (transform.parent==null || transform.parent.gameObject.activeInHierarchy);
@@ -41,7 +62,11 @@ namespace UnityEngine {
     public static Vector3 one=>new Vector3(1,1,1);
     public static Vector3 operator *(Vector3 a,float g)=>new Vector3(a.x*g,a.y*g,a.z*g);
  }
- public struct Rect { public float xMin,yMin,xMax,yMax; public float width=>xMax-xMin;public float height=>yMax-yMin; public Vector2 center=>new Vector2(width/2,height/2); }
+ public struct Rect {
+    public float xMin,yMin,xMax,yMax;
+    public Rect(float x,float y,float w,float h){xMin=x;yMin=y;xMax=x+w;yMax=y+h;}
+    public float width=>xMax-xMin;public float height=>yMax-yMin; public Vector2 center=>new Vector2(width/2,height/2);
+ }
  public static class Mathf {
     public const float PI=(float)Math.PI;public static float Sin(float a)=>(float)Math.Sin(a);public static float Cos(float a)=>(float)Math.Cos(a);
     public static float Min(float a,float b)=>Math.Min(a,b); public static float Max(float a,float b)=>Math.Max(a,b);
@@ -84,6 +109,7 @@ namespace UnityEngine.UI {
     }
  }
  public class MaskableGraphic:Component { public RectTransform rectTransform=>gameObject.transform; public Color color;public bool raycastTarget; public void SetVerticesDirty(){} protected virtual void OnPopulateMesh(VertexHelper v){} protected virtual void OnDisable(){} }
+ public class RawImage:MaskableGraphic {public Texture texture;public Rect uvRect;}
  public class GraphicRaycaster:Component {}
  public class Text:MaskableGraphic {
     public Font font; public int fontSize,resizeTextMinSize,resizeTextMaxSize;public FontStyle fontStyle;
@@ -95,4 +121,8 @@ namespace UnityEngine.UI {
 }
 internal class BppDock {
   public bool Slot(float now,float scale,int w,int h,out UnityEngine.Vector2 pos,out float side){pos=new UnityEngine.Vector2(1710,-45);side=52;return true;}
+}
+internal sealed class CardArtSource {
+    internal static Func<string,System.Threading.Tasks.Task<UnityEngine.Texture>> Fetch;
+    internal System.Threading.Tasks.Task<UnityEngine.Texture> Load(string id){return Fetch?.Invoke(id);}
 }

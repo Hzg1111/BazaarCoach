@@ -287,8 +287,8 @@ def _keep_warm(key, process):
 
 @contextmanager
 def _lease(args):
-    # Only cache an idle two-lane process. Session.Listen creates a new Session
-    # from each complete packet, including new templates, rules and formations.
+    # A warm process may keep immutable definitions. Every packet still
+    # rebuilds its own Session with fresh cards, rules and formations.
     key = (WORKER.stat().st_mtime_ns, card_stats._ARCHIVE.stat().st_mtime_ns)
     process = None
     item = _take_idle()
@@ -313,8 +313,12 @@ def _lease(args):
 
 def _launch(args):
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
-    env = dict(os.environ, DOTNET_PROCESSOR_COUNT="2", POWERSHELL_TELEMETRY_OPTOUT="1",
+    # Leave a quarter of the logical processors free for Unity and the OS.
+    lanes = max(1, min(12, (os.cpu_count() or 2) * 3 // 4))
+    env = dict(os.environ, DOTNET_PROCESSOR_COUNT=str(lanes), POWERSHELL_TELEMETRY_OPTOUT="1",
                POWERSHELL_UPDATECHECK="Off", BAZAARCOACH_MANAGED=str(MANAGED), BAZAARCOACH_WORKER=str(WORKER))
+    if lanes > 2:
+        env["DOTNET_gcServer"] = "1"
     return subprocess.Popen(args, cwd=HOME, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace",
                             creationflags=flags, env=env)
@@ -357,9 +361,25 @@ def worker(packet, warnings, *, timeout=90):
         timer.daemon = True
         timer.start()
         try:
-            ready = exchange(packet)
+            # Send the complete packet to a new worker. Only omit definitions
+            # acknowledged by this exact process. A training card can share
+            # its ID across different days, so compare the full JSON as well.
+            cache = getattr(process, "_coach_specs", {})
+            templates = packet["templates"]
+            specs = {key: json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+                     for key, value in templates.items()}
+            wire = packet
+            if cache:
+                wire = dict(packet, templates={key: None if cache.get(key) == specs[key] else value
+                                               for key, value in templates.items()})
+            ready = exchange(wire)
             if not isinstance(ready, dict) or ready.get("ready") is not True:
                 raise ValueError("无法确认战斗引擎状态")
+            if ready.get("templateCache") == 1 and ready.get("cached", 0) > 0:
+                cache.update(specs)
+                process._coach_specs = cache
+            else:
+                cache.clear()
             warnings.extend(ready.get("warnings", []))
             yield exchange
         finally:

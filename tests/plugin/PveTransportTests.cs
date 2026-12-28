@@ -112,6 +112,10 @@ public static class PveTransportTests
                     Check((int)response["limit"]==limit && response["targetHp"]==null,
                           "Search limit was interpreted as training HP");
                 }
+                pipe.RequestRefresh("事件42",reviewRow:3,reportId:7);
+                var review=Wait(pipe,"ready");
+                Check((int)review["reportId"]==8 && (int)review["focus"]==3,
+                      "The selected row and its report must travel together");
                 pipe.RequestRefresh("crash");
                 Wait(pipe, "error");
                 pipe.Stop(3000);

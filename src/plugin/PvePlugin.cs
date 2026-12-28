@@ -24,6 +24,7 @@ public sealed class PvePlugin : BaseUnityPlugin
     private ConfigEntry<int> reportScale, searchLimit;
     private BaseUnityPlugin bpp;
     private string session, pendingKey;
+    private int reviewRow, reviewId;
     private float captureAt;
     private const float ConfirmDelay = .25f;
     private long pendingTicket;
@@ -120,6 +121,7 @@ public sealed class PvePlugin : BaseUnityPlugin
                 }
                 EnsureHud(); hud.Tick(now);
             }
+            if(shown && hud!=null && hud.Prepared) hud.RefreshPictures();
             if(animating) animating=hud.Animate(now);
             if(session==null) return;
             if(!shown)
@@ -202,6 +204,11 @@ public sealed class PvePlugin : BaseUnityPlugin
     private long Publish(JObject frame)
     {
         page.Observe(frame);
+        if(shown && view.Status=="ready" && page.Changed && !view.Stale)
+        {
+            view.Stale=true;
+            hud.Paint(view);
+        }
         return writer.Post(frame, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), session);
     }
     private void ReportError(string message)
@@ -291,7 +298,10 @@ public sealed class PvePlugin : BaseUnityPlugin
         }
         deadline=Time.unscaledTime+(view.Limit>=256 ? 205 : 115);
         view.Status="running";
-        bridge.RequestRefresh(key,limit:view.Limit);
+        if(reviewRow!=0 && !page.Changed)
+            bridge.RequestRefresh(key,reviewRow:reviewRow,reportId:reviewId);
+        else bridge.RequestRefresh(key,limit:view.Limit);
+        reviewRow=reviewId=0;
         return true;
     }
     private void AdjustTarget(int direction)
@@ -317,6 +327,12 @@ public sealed class PvePlugin : BaseUnityPlugin
             {
                 if(!CheckPage(frame)) return;
                 pendingKey=view.Key;
+                if(view.CanReview && page.SameBoard(frame))
+                {
+                    reviewRow=view.Current.Number;
+                    reviewId=view.ReportId;
+                    view.Reviewing=view.Current.Review;
+                }
                 deadline=Time.unscaledTime+24;
                 captureAt=Time.unscaledTime+ConfirmDelay;
                 page.BeginRead(frame);
@@ -331,6 +347,7 @@ public sealed class PvePlugin : BaseUnityPlugin
         var old=bridge;
         bridge=null;
         pendingKey=null; pendingTicket=0;
+        reviewRow=reviewId=0;
         if(session!=null && writer!=null)
             writer.Post(new JObject(),DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),session);
         session=null; page=null;

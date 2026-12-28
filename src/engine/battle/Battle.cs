@@ -129,7 +129,10 @@ public sealed class Session
     private readonly uint day, hour;
     private readonly List<string> warnings = new();
 
-    private Session(JObject obj)
+    private sealed record StaticCard(TCardBase Data, bool NeedsStash);
+    // Single-packet constructor retained for the offline effect probes.
+    private Session(JObject obj) : this(obj,new Dictionary<string,StaticCard>()) {}
+    private Session(JObject obj, Dictionary<string,StaticCard> catalog)
     {
         day = (uint)obj["day"];
         hour = (uint)obj["hour"];
@@ -163,14 +166,24 @@ public sealed class Session
         // can read the stash even without a WorksFromStash tooltip. The
         // latter also covers passives like Signet Ring that target the hero.
         // Actual effect eligibility is checked by ActiveIn/WorksIn at runtime.
-        bool needsStash = records.Descendants().OfType<JProperty>().Any(p =>
-            (p.Name == "TargetSection" && p.Value.Type == JTokenType.String &&
-             ((string)p.Value).EndsWith("Stash", StringComparison.Ordinal))
-            || (p.Name == "WorksFromStash" && p.Value.Type == JTokenType.Boolean && (bool)p.Value));
+        bool needsStash = false;
         foreach (var pair in records)
         {
-            var data = pair.Value.ToObject<TCardBase>(serializer);
-            if (data.Id.ToString() != pair.Key) throw new InvalidDataException("Template mismatch");
+            StaticCard entry;
+            if (pair.Value.Type == JTokenType.Null) {
+                if (!catalog.TryGetValue(pair.Key,out entry)) throw new InvalidDataException("Unknown template reference");
+            } else {
+                var spec = (JObject)pair.Value;
+                var parsed = spec.ToObject<TCardBase>(serializer);
+                if (parsed.Id.ToString() != pair.Key) throw new InvalidDataException("Template mismatch");
+                bool stash = spec.Descendants().OfType<JProperty>().Any(p =>
+                    (p.Name == "TargetSection" && p.Value.Type == JTokenType.String &&
+                     ((string)p.Value).EndsWith("Stash", StringComparison.Ordinal))
+                    || (p.Name == "WorksFromStash" && p.Value.Type == JTokenType.Boolean && (bool)p.Value));
+                catalog[pair.Key] = entry = new(parsed,stash);
+            }
+            var data = entry.Data;
+            needsStash |= entry.NeedsStash;
             if (data.InternalName == "Base Rage Effect") RunContext.BaseRageEffect = data;
             templates[pair.Key] = data;
         }
@@ -341,6 +354,9 @@ public sealed class Session
         }
     }
 
+    // The host sets DOTNET_PROCESSOR_COUNT before this process starts.
+    private static readonly int Lanes = Math.Min(12, Environment.ProcessorCount);
+
     private object Batch(JObject args)
     {
         int samples = (int)args["samples"], seed = (int)args["seed"];
@@ -357,7 +373,7 @@ public sealed class Session
             targetHp = (int)hp;
         }
         var all = new Trial[checked(samples * pairs.Length)];
-        Parallel.For(0, all.Length, new ParallelOptions {MaxDegreeOfParallelism = Math.Min(2, Environment.ProcessorCount)},
+        Parallel.For(0, all.Length, new ParallelOptions {MaxDegreeOfParallelism = Lanes},
             i => {
                 var pair = pairs[i / samples];
                 all[i] = Fight(pair[0],pair[1],unchecked(seed + (i % samples) * 7919 + (benchmark ? 0 : pair[1] * 1000003)),
@@ -391,19 +407,30 @@ public sealed class Session
 
     public static void Listen()
     {
+        ThreadPool.GetMinThreads(out var threads, out var io);
+        ThreadPool.SetMinThreads(Math.Max(threads, Lanes), io);
         Session current = null;
+        // Only immutable definitions are shared. Never reuse a calibrated
+        // side, a roll or a score between two reports.
+        var catalog = new Dictionary<string,StaticCard>();
         string line;
         while ((line = Console.ReadLine()) != null)
         {
             try {
                 var obj = JObject.Parse(line);
                 if (obj["templates"] != null) {
-                    current = new Session(obj);
-                    Console.WriteLine(JsonConvert.SerializeObject(new {ready=true, warnings=current.warnings}));
+                    current = new Session(obj,catalog);
+                    if (catalog.Count>512) catalog.Clear();
+                    Console.WriteLine(JsonConvert.SerializeObject(new {ready=true, warnings=current.warnings,
+                        templateCache=1, cached=catalog.Count}));
                 }
                 else Console.WriteLine(JsonConvert.SerializeObject(current.Batch(obj)));
             }
-            catch (Exception ex) {Console.WriteLine(JsonConvert.SerializeObject(new {error=ex.GetBaseException().Message}));}
+            catch (Exception ex) {
+                catalog.Clear();
+                current = null;
+                Console.WriteLine(JsonConvert.SerializeObject(new {error=ex.GetBaseException().Message}));
+            }
         }
     }
 }

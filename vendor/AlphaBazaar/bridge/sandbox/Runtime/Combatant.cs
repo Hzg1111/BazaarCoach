@@ -7,10 +7,17 @@ namespace BazaarSandbox.Runtime;
 public sealed class Inventory : IPlayerInventory
 {
     private SocketedContainer _container = new();
+    internal int LayoutRevision { get; private set; }
     SocketedContainer IPlayerInventory.Container
     {
         get => _container;
-        set => _container = value;
+        set
+        {
+            if (ReferenceEquals(_container, value)) return;
+            _container = value;
+            LayoutRevision++;
+            CardInstance.TargetGeneration++;
+        }
     }
     public SocketedContainer Container => _container;
 
@@ -25,12 +32,15 @@ public sealed class Inventory : IPlayerInventory
         _container.Sockets[(int)socketId] = instance;
         // A Medium/Large card occupies its trailing sockets too, so neighbour
         // lookups (adjacent, left-of, right-of) land on the right card.
-        for (var i = 1; i < (int)instance.Size; i++)
+        int width = (int)instance.Size;
+        for (var i = 1; i < width; i++)
         {
             var index = (int)socketId + i;
             if (index < SocketedContainer.SocketCount) _container.Sockets[index] = instance;
         }
         Cards.Add(instance);
+        LayoutRevision++;
+        CardInstance.TargetGeneration++;
         return true;
     }
 
@@ -39,18 +49,34 @@ public sealed class Inventory : IPlayerInventory
     public bool RemoveItem(ISocketable item)
     {
         if (item is not CardInstance instance) return false;
+        bool changed = false;
         for (var i = 0; i < SocketedContainer.SocketCount; i++)
             if (ReferenceEquals(_container.Sockets[i], instance))
+            {
                 _container.Sockets[i] = null;
-        return Cards.Remove(instance);
+                changed = true;
+            }
+        bool removed = Cards.Remove(instance);
+        if (changed || removed)
+        {
+            LayoutRevision++;
+            CardInstance.TargetGeneration++;
+        }
+        return removed;
     }
 
-    public List<ICard> GetItems() => Cards.Cast<ICard>().ToList();
+    public List<ICard> GetItems()
+    {
+        var items = new List<ICard>(Cards.Count);
+        foreach (var item in Cards) items.Add(item);
+        return items;
+    }
     public IEnumerable<ICard> GetItemsAsEnumerable() => Cards;
 }
 
 public sealed class Combatant : IPlayer
 {
+    internal FoldMask InputMask;
     public ECombatantId CombatantId { get; init; }
     public EHero Hero { get; init; } = EHero.Common;
     public string Label { get; init; } = "";

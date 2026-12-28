@@ -18,6 +18,7 @@ import placement_effects
 
 _WIDTH = {"Small": 1, "Medium": 2, "Large": 3}
 _STASH = 10
+_TIERS = ("Bronze", "Silver", "Gold", "Diamond", "Legendary")
 _Links = namedtuple("_Links", "targets weapons ammo single edges reloads flanks bonus filtered split attack broad counts")
 
 
@@ -876,7 +877,58 @@ def _deepen(seen, add, linked, nearby, direct, links, hand, stash, widths,
     rearrange(24)
 
 
-def generate(state, limit=64, *, enemies=()):
+def copy_signature(card):
+    """Group interchangeable copies, never just the printed card name."""
+    attrs = card.get("attributes") or {}
+    return (card.get("template") or card["id"], card.get("tier") or "",
+            card.get("enchant") or "", card.get("size") or "",
+            tuple(sorted(card.get("tags") or ())),
+            tuple(sorted((k, v) for k, v in attrs.items() if type(v) is int)))
+
+
+def _copies(state, widths):
+    """Order the available copies before the search spends a candidate slot."""
+    groups = {}
+    items = {c["id"]: c for c in state["cards"] if c.get("id") in widths}
+    for key, c in items.items():
+        if c.get("template"):
+            groups.setdefault((c["template"], widths[key]), []).append(key)
+
+    def priority(key):
+        card = items[key]
+        a = card.get("attributes") or {}
+        tier = card.get("tier")
+        return (_TIERS.index(tier) if tier in _TIERS else -1,
+                bool(card.get("enchant") not in (None, "", "None")),
+                -(a.get("CooldownMax") or 0), a.get("DamageAmount") or 0,
+                a.get("CritChance") or 0)
+
+    variants = {}
+    for keys in groups.values():
+        if len(keys) < 2:
+            continue
+        ordered = sorted(keys, key=priority, reverse=True)
+        signatures = {k: copy_signature(items[k]) for k in ordered}
+        for k in ordered:
+            alternatives = tuple(i for i in ordered if signatures[i] != signatures[k])
+            if alternatives:
+                variants[k] = (alternatives, priority(alternatives[0]) > priority(k))
+    return variants
+
+
+def _substitutions(layout, variants):
+    """Same sockets, one substitution at a time. Never use an instance twice."""
+    present = {k for k, _ in layout}
+    for index, (k, slot) in enumerate(layout):
+        if k not in variants:
+            continue
+        options, preferred = variants[k]
+        for other in options:
+            if other not in present:
+                yield layout[:index] + ((other, slot),) + layout[index+1:], preferred and other == options[0]
+
+
+def generate(state, limit=64, *, enemies=(), retry=None):
     """Return board placements as [instance_id, absolute_left_socket] pairs.
 
     The baseline comes first, including an empty original board. Alternatives
@@ -929,6 +981,8 @@ def generate(state, limit=64, *, enemies=()):
     if limit > 1 and total > 1:
         key_for = placement_effects.make_key(state, widths, enemies)
         effects = {key_for(tuple(original))}
+        variants = _copies(state, widths)
+        sample = 24
 
         def add(layout):
             if not layout or len(seen) >= limit or layout in seen:
@@ -940,10 +994,15 @@ def generate(state, limit=64, *, enemies=()):
             seen[layout] = None
             return True
 
+        if retry:
+            # Keep a legal challenger from the current report. The remainder
+            # mixes new owned rosters and the usual link-aware candidates.
+            previous = tuple(map(tuple, retry["board"]))
+            if all(k in widths for k, _ in previous):
+                add(previous)
         # Keep one deterministic stream across depths, even when a larger
         # tier can exhaust all legal layouts.
-        sample = 24
-        rng = Random(838)
+        rng = Random(retry["seed"] if retry else 838)
         all_layouts = _draw(ids, widths, low, capacity, available, sample, rng)
         stash.sort()
         direct = _direct_swaps(original, stash, widths)
@@ -978,11 +1037,20 @@ def generate(state, limit=64, *, enemies=()):
                 all_layouts,
             ]
             remaining = chain(early, _round_robin(streams))
+        if retry:
+            # Avoid replaying the same deterministic prefix at every click.
+            pool = _draw(ids, widths, low, capacity, available[-2:], 96, rng)
+            remaining = _round_robin([remaining, pool, remaining])
         for layout in remaining:
             add(layout)
             if len(seen) >= min(sample, limit):
                 break
         if total > sample and limit > sample:
+            if retry:
+                for layout in _draw(ids, widths, low, capacity, available[-2:], limit, rng):
+                    if len(seen) >= sample + (limit - sample) // 3:
+                        break
+                    add(layout)
             for layout in islice(unlocks, 8):
                 add(layout)
             _deepen(seen, add, linked, nearby, direct, links, hand, stash, widths,
@@ -990,6 +1058,34 @@ def generate(state, limit=64, *, enemies=()):
             if total <= limit:
                 for layout in _draw(ids, widths, low, capacity, available, limit, rng):
                     add(layout)
+        if variants:
+            # Expand each seed before any fight. Keep this out of _deepen's
+            # roster counters: a second copy must not suppress a new link.
+            indexed = {}
+            peers = {}
+            candidates = {}
+            def include(layout):
+                key = key_for(layout)
+                if key not in indexed and len(candidates) < limit:
+                    indexed[key] = len(candidates)
+                    candidates[layout] = None
+                return indexed.get(key)
+            include(tuple(original))
+            for layout in seen:
+                variants_for_layout = list(_substitutions(layout, variants))
+                for other, preferred in variants_for_layout:
+                    if preferred:
+                        include(other)
+                i = include(layout)
+                for other, _ in variants_for_layout:
+                    j = include(other)
+                    if i is not None and j is not None and i != j:
+                        peers.setdefault(i, []).append(j)
+                        peers.setdefault(j, []).append(i)
+                if len(candidates) >= limit:
+                    break
+            seen = candidates
+            result["peers"] = peers
     result["layouts"] = [[list(pair) for pair in layout] for layout in seen]
     result["exhaustive"] = total <= limit and not warnings
     return result

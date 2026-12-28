@@ -63,7 +63,7 @@ $files = @('Runtime/CardInstance.cs','Runtime/Combatant.cs','Runtime/RunContext.
     'Runtime/TierResolver.cs','Engine/CombatEngine.cs','Engine/ActionExecutor.cs',
     'Engine/ActionExecutor.Parameters.cs','Engine/Coverage.cs','Engine/CombatRules.cs') |
     ForEach-Object { Join-Path $sandbox $_ }
-$files += @('Battle.cs','Transforms.cs') | ForEach-Object { Join-Path $root "src/engine/battle/$_" }
+$files += @('Battle.cs','Transforms.cs','AuraTargets.cs') | ForEach-Object { Join-Path $root "src/engine/battle/$_" }
 $refs = @(Get-ChildItem -LiteralPath (Join-Path $PSHOME 'ref') -Filter '*.dll' | Sort-Object Name | ForEach-Object FullName)
 $refs += Join-Path $PSHOME 'Newtonsoft.Json.dll'
 $refs += @('BazaarGameShared','MessagePack','MessagePack.Annotations','Nanoid') | ForEach-Object { Join-Path $managed "$_.dll" }

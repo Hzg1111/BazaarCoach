@@ -163,6 +163,7 @@ internal sealed partial class PveHud
     private readonly Text[] graphValues=new Text[3];
     private readonly Text[] graphTicks=new Text[DamageChart.MaxTicks];
     private static readonly string[] shortNames={"原位","换位","换阵"};
+    private static readonly string[] planNames={"原位","仅换位","仓库换阵"};
     private bool graphHidden;
     private bool expanded;
     private int percent;
@@ -550,68 +551,9 @@ internal sealed partial class PveHud
             tierOptions[i].color=active?Selected:Button;
             tierNames[i].text=(active?"◆  ":"     ")+PveView.TierNames[i];
             tierNames[i].color=active?Light:Soft;
-            if(active) tierLabel.text=PveView.TierNames[i]+" "+v.Limit+"  ▲";
+            if(active) tierLabel.text=PveView.TierNames[i]+" "+v.Limit+" 套 ▲";
         }
         tierLabel.color=tierButton.raycastTarget?Light:Quiet;
-    }
-
-    private void BuildGraph()
-    {
-        var p=content.transform;
-        graphToggle=Face(p,"切换伤害曲线",226,182,64,26,Button,Line,6,delegate {
-            graphHidden=!graphHidden;
-            if(lastView!=null) Paint(lastView);
-        });
-        graphButton=Label(graphToggle.transform,"伤害图",0,0,64,26,14,Gold,TextAnchor.MiddleCenter);
-        graphFrame=Face(p,"平均累计伤害",10,0,348,132,Base,Line,8);
-        var root=graphFrame.transform;
-        graphTime=Label(root,"",4,2,58,23,13,Soft,TextAnchor.MiddleCenter);
-        for(int i=0;i<3;i++)
-            graphValues[i]=Label(root,"",62+94*i,2,93,23,13,DamageChart.Ink[i],TextAnchor.MiddleCenter,true);
-        graph=Node(root,"按住拖动查看累计伤害",50,33,280,76).gameObject.AddComponent<DamageChart>();
-        graph.raycastTarget=true;
-        graph.Readout=ShowDamage;
-    }
-    private void BuildGraphScale()
-    {
-        var p=graphFrame.transform;
-        graphHigh=Label(p,"",2,23,44,18,13,Quiet,TextAnchor.MiddleRight);
-        graphTarget=Label(p,"",2,0,44,18,13,DamageChart.Threshold,TextAnchor.MiddleRight);
-        for(int i=0;i<graphTicks.Length;i++)
-            graphTicks[i]=Label(p,"",0,111,40,18,13,Quiet,TextAnchor.MiddleCenter);
-    }
-    private static string Amount(long n)
-    {
-        if(n>=1000000) return (n/1000000.0).ToString("0.#")+"M";
-        return n>=10000?(n/1000.0).ToString("0.#")+"k":n.ToString();
-    }
-    private void ShowDamage(int point)
-    {
-        graphTime.text=(point*.25f).ToString("0.##")+" 秒";
-        for(int i=0;i<3;i++)
-        {
-            var curve=lastView?.Rows[i]?.Curve;
-            graphValues[i].text=shortNames[i]+" "+(curve==null?"—":Amount(curve[point]));
-        }
-    }
-    private int PaintGraph(PveView v,int footer)
-    {
-        graphFrame.rectTransform.anchoredPosition=new Vector2(10,-footer);
-        graph.Bind(v);
-        graphTarget.text=Amount(v.DisplayHp);
-        graphTarget.rectTransform.anchoredPosition=new Vector2(2,-(100-76*graph.TargetFraction));
-        graphHigh.text=Amount((long)graph.Ceiling)+(graph.Clipped?"+":"");
-        for(int i=0;i<graphTicks.Length;i++)
-        {
-            var label=graphTicks[i];
-            bool visible=i<=graph.Intervals;
-            label.gameObject.SetActive(visible);
-            if(!visible) continue;
-            int point=graph.Tick(i);
-            label.text=(point*.25f).ToString("0.##")+(point==graph.End?"s":"");
-            label.rectTransform.anchoredPosition=new Vector2(30+280f*point/graph.End,-111);
-        }
-        return footer+137;
     }
 
     private void BuildReader()
@@ -718,6 +660,7 @@ internal sealed partial class PveHud
     }
     internal void Hide()
     {
+        if(shownLayout!=null) ReleaseBoard();
         pendingOpen=null;
         if(tierOverlay!=null) tierOverlay.gameObject.SetActive(false);
         if(updatePage!=null && updatePage.activeSelf) updatePage.SetActive(false);
@@ -731,6 +674,7 @@ internal sealed partial class PveHud
     }
     internal void Dispose()
     {
+        ReleaseBoard();
         if(root!=null) UnityEngine.Object.Destroy(root.gameObject);
         if(font!=null) UnityEngine.Object.Destroy(font);
     }
@@ -757,18 +701,24 @@ internal sealed partial class PveHud
         f.SetVerticesDirty();
         indices[i].color=active?Light:Soft;
         names[i].color=active?Light:Body;
+        // Formation names have a fixed, short vocabulary. Wrapping a label
+        // next to the recommendation mark can clip the entire line at fractional DPI.
+        names[i].resizeTextForBestFit=!formation;
+        names[i].horizontalOverflow=formation?HorizontalWrapMode.Overflow:HorizontalWrapMode.Wrap;
+        names[i].verticalOverflow=formation?VerticalWrapMode.Overflow:VerticalWrapMode.Truncate;
+        names[i].fontSize=formation?15:16;
         float share;
         if(formation)
         {
             bool measured=ready && r.Damage>=0 && r.Samples>0;
             bool best=measured && r.Recommended && !lastView.Stale;
-            names[i].text=r.Name+(best?" · 荐":"");
-            hp[i].text=measured?r.Kills+"/"+r.Samples:"—";
+            names[i].text=(string.IsNullOrWhiteSpace(r.Name)?planNames[i]:r.Name)+(best?" · 荐":"");
+            hp[i].text=measured?(r.Audited?r.AuditWins+"/"+r.AuditTotal:r.Kills+"/"+r.Samples):"—";
             current[i].text=measured?r.DamageLabel:"—";
             current[i].color=best?Light:measured?Body:Quiet;
             recommended[i].text=measured?(lastView.Projection && !lastView.HealthReplayed && r.Kills==0?"未达标":r.KillTime):"—";
             recommended[i].color=best?Green:measured && r.Kills==0?Orange:Soft;
-            share=measured?Mathf.Clamp01((float)r.Kills/r.Samples):0;
+            share=measured?Mathf.Clamp01(r.Audited?(float)r.AuditWins/r.AuditTotal:(float)r.Kills/r.Samples):0;
             bars[i].color=best?Green:Gold;
         }
         else
@@ -776,11 +726,12 @@ internal sealed partial class PveHud
             names[i].text=r.Name;
             hp[i].text=r.Health>0?r.Health.ToString():busy?"…":"—";
             current[i].text=r.Rate(false);
-            current[i].color=Tone(r.Win);
+            current[i].color=Tone(r.ShownRate(false));
             recommended[i].text=r.Better?r.Rate(true):r.Win>=0?"同原位":"—";
-            recommended[i].color=r.Better?Green:Quiet;
-            share=Mathf.Clamp01((float)r.Win/100f);
-            bars[i].color=Tone(r.Win);
+            recommended[i].color=r.Better?Tone(r.ShownRate(true)):Quiet;
+            share=Mathf.Clamp01((float)r.ShownRate(false)/100f);
+            bars[i].color=Tone(r.ShownRate(false));
+            if(lastView.Stale) current[i].color=recommended[i].color=bars[i].color=Quiet;
         }
         bars[i].rectTransform.sizeDelta=new Vector2(53*share,2);
     }
@@ -798,7 +749,7 @@ internal sealed partial class PveHud
         if(v.Stale)
         {
             advice.color=Orange;
-            advice.text="调整前战报 · "+r.Name;
+            advice.text="调整前战报 · 当前站位未测";
             return visual && !expanded?"":r.Board;
         }
         if(v.IsFormation)
@@ -807,18 +758,18 @@ internal sealed partial class PveHud
             if(v.Adjusting)
             {
                 advice.text=r.Name+origin;
-                return visual && !expanded?"":Append(r.Moves,r.Board);
+                return visual && !expanded?"":r.Board;
             }
             bool valid=r.Damage>=0 && r.Samples>0;
             advice.text=valid?r.Name+(r.Recommended?" · 推荐":" · 仅对照")+origin:r.Name+" · "+r.Metric;
             if(visual && !r.Layout.Changed && r.Recommended) advice.text="保留原位 · 无需换牌";
             if(valid && r.Recommended && !expanded && !v.Projection && !String.IsNullOrEmpty(r.Gain))
                 advice.text=r.Name+" · "+r.Gain;
-            if(valid && (!visual || expanded)) text=Append(r.Moves,r.Board);
+            if(valid && (!visual || expanded)) text=visual?r.Board:Append(LayoutTitle(v),r.Board);
             if(expanded || !valid || (!r.Recommended && r.Explain)) text=Append(text,r.Reason);
             if(expanded && v.HasCurve)
             {
-                text=Append(text,"曲线按血线自动缩放，左右拖动可比较同一时刻的平均累计伤害。");
+                text=Append(text,"按住曲线拖动，看同一时刻的伤害差。达标均时只统计成功场次。");
                 text=Append(text,"点 − / + 移动血线，点数字恢复同日估血。血量联动自动复算。");
             }
             if(expanded) text=Append(text,v.Projection?"用时只计达到血线的场次。":"表中伤害含溢出，用时只计击杀场次。");
@@ -835,15 +786,33 @@ internal sealed partial class PveHud
             else
             {
                 advice.color=r.Better?Green:r.Win==0?Orange:Body;
-                advice.text="原位 "+r.Wins+"/"+r.Samples+" 胜  ·  "+
-                    (r.Better?(visual?"按下方方案调整":"建议从左端格 0 起摆放"):r.Win==0?"原位未获胜":"保留原位");
-                if(r.Better && (!visual || expanded)) text=r.Board;
+                string actual=r.OriginalTrials>0?r.OriginalWins+"/"+r.OriginalTrials:r.Wins+"/"+r.Samples;
+                advice.text="原位 "+actual+" 胜  ·  "+
+                    (r.Better && r.BestWins>=0?"图中方案 "+r.BestWins+"/"+r.Samples+" 胜":
+                     r.Better?(visual?"按下图摆放":"建议从左端格 0 起摆放"):r.Win==0?"原位未获胜":"保留原位");
+                if(r.Better && (!visual || expanded)) text=visual?r.Board:Append(LayoutTitle(v),r.Board);
             }
             if(expanded || r.Win<=0 || r.Explain)
                 text=Append(text,r.Reason);
             if(!String.IsNullOrEmpty(r.Estimate)) text=Append(text,r.Estimate);
             if(v.ShowMessage && v.Message!=r.Estimate) text=Append(text,v.Message);
             if(expanded) text=Append(text,"原位胜率基于本次模拟，不保证实际结果。");
+        }
+        if(r.Audited && !v.Adjusting)
+        {
+            int missed=r.AuditTotal-r.AuditWins;
+            advice.color=missed==0?Green:Orange;
+            advice.text=v.IsFormation?"验证 "+r.AuditWins+"/"+r.AuditTotal+" 达标":
+                (r.Better?"图中方案 ":"原位 ")+r.AuditWins+" 胜 "+(missed-r.AuditDraws)+" 负"+
+                (r.AuditDraws>0?" "+r.AuditDraws+" 平":"");
+            if(v.IsFormation)
+                text=Append((missed>0?missed+" 场未达标。":"")+"曲线与用时取自原对比。", text);
+        }
+        else if(r.Searched && !v.Adjusting)
+        {
+            string result=v.IsFormation?(r.Review=="verify"?"找到全部达标方案":"这轮未找到全部达标方案"):
+                          (r.Review=="verify"?"本轮找到全胜样本":"这轮未找到全胜阵容");
+            text=Append(result,text);
         }
         return text;
     }
@@ -870,6 +839,7 @@ internal sealed partial class PveHud
         int footer=135;
         if(!page)
         {
+            if(shownLayout!=null) ReleaseBoard();
             bool error=v.Status=="error";
             emptyTitle.text=error?"无法读取战报":v.Busy?"正在读取牌面…":"当前没有可模拟的牌面";
             emptyDesc.text=error?Trim(v.Message,60):v.Busy?"选野怪时比较胜率，其他选项页比较站位。":
@@ -892,8 +862,8 @@ internal sealed partial class PveHud
                 targetReset.raycastTarget=!v.Busy && v.DisplayHp!=v.AutoHp;
             }
             hpHeading.text=formation?(v.Projection && !v.HealthReplayed?"达标":"击杀"):"开战生命";
-            leftHeading.text=formation?"伤害":"原位";
-            rightHeading.text=formation?"用时":"调整后";
+            leftHeading.text=formation?"伤害":v.Stale?"旧原位":"原位";
+            rightHeading.text=formation?"用时":v.Stale?"旧方案":"图中方案";
             int y=66;
             for(int i=0;i<3;++i)
             {
@@ -931,12 +901,15 @@ internal sealed partial class PveHud
         action.rectTransform.anchoredPosition=new Vector2(230,-footer);
         action.raycastTarget=!v.Adjusting && !v.Busy;
         action.color=v.Busy || v.Adjusting?Button:C(0x8C6124);
-        actionLabel.text=v.Busy ? (v.Samples>0 && !v.ChangedTier?"复测中…":page?"模拟中…":"读取中…") :
+        actionLabel.text=v.Busy ? (v.Reviewing=="verify"?"验证中…":v.Reviewing=="seek"?"找阵中…":
+            v.Samples>0 && !v.ChangedTier?"复测中…":page?"模拟中…":"读取中…") :
             v.Status=="error" ? "重试" : !page ? "知道了" :
             v.Status!="ready" ? (formation?"比较站位":"模拟胜率") : v.Stale ? "重新模拟" :
             v.ChangedTier ? "按此档模拟" :
+            v.CanReview ? (v.Current.Review=="verify"?(v.Current.Audited?"再次验证":"验证此阵"):
+                           formation?"找全达标方案":"找全胜阵容") :
             v.Projection ? "按新血量复测" :
-            v.CanFold ? "收起战报" : "复测 64 场";
+            v.CanFold ? "收起战报" : "重新比较";
         Place();
     }
 }

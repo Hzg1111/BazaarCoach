@@ -53,6 +53,7 @@ def board(game, mode, session):
 def simulate(game, tmp, mode):
     session = uuid.uuid4().hex
     data = board(game, mode, session)
+    owned = {card["template"].lower() for card in data["cards"] if card["type"] == "Item"}
     snapshot = tmp / "synthetic.json"
     base = game / "BepInEx/BazaarCoach"
     env = dict(os.environ, BAZAARCOACH_SNAPSHOT=str(snapshot), PATH=os.environ["SystemRoot"] + r"\System32")
@@ -93,6 +94,9 @@ def simulate(game, tmp, mode):
                         break
                 need(msg["status"] == "ready" and msg["samples"] == samples and len(msg["rows"]) == 3, msg)
                 need(msg["limit"] == limit and 0 < msg["rosters"] <= msg["tested"] <= limit, msg)
+                for row in msg["rows"]:
+                    for card in row.get("layout", []):
+                        need(card.get("template") in owned, "Card art key missing or not owned")
                 if mode == "pve":
                     need(all("curve" not in r for r in msg["rows"]), "Chart on a monster report")
                     need(all(r.get("hp") and r["win"] >= 0 for r in msg["rows"]), msg)
@@ -124,6 +128,24 @@ def simulate(game, tmp, mode):
                              and [r["curve"] for r in cached["rows"]] == curves, "Threshold reran the fight")
                     need(cached["rows"] == msg["rows"], "Lost original score or selected boards")
                 print(f"{mode}, {samples} trials, {len(msg['rows'])} rows, {time.monotonic()-start:.2f}s", flush=True)
+            # Exercise the real pipe with a tagged report, after the legacy
+            # refinement already reached 64 samples.
+            row = next(r for r in msg["rows"] if r.get("review"))
+            tag = msg["reportId"]
+            write()
+            proc.stdin.write(f"refresh {info['key']} review={tag}:{row['index']}\n")
+            proc.stdin.flush()
+            while True:
+                msg = result.get(timeout=100)
+                if msg["status"] != "running":
+                    break
+            need(msg["status"] == "ready" and msg["reportId"] > tag, "Blocked review")
+            selected = next(r for r in msg["rows"] if r["index"] == msg["focus"])
+            if row["review"] == "verify":
+                need(selected["layout"] == row["layout"] and selected["audit"]["samples"] == 256,
+                     "Verification changed the selected layout")
+            else:
+                need(selected["searched"], "Expected a search for an undefeated candidate")
             # A sale on this page marks the report stale without starting a new simulation.
             data["cards"].pop()
             data["seq"] += 1

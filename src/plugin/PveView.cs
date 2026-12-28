@@ -20,11 +20,23 @@ internal sealed class PveView
         internal double Damage, Seconds;
         internal int Kills;
         internal string Metric, Moves, Gain;
+        internal string Review;
+        internal bool Searched;
+        internal int BestWins, AuditWins, AuditDraws, AuditTotal;
+        internal int OriginalTrials, OriginalWins;
+        internal bool Audited { get { return AuditTotal>0; } }
+        internal double ShownRate(bool plan)
+        {
+            if(Audited && plan==Better) return 100.0*AuditWins/AuditTotal;
+            if(!plan && OriginalTrials>0) return 100.0*OriginalWins/OriginalTrials;
+            return plan && Better ? Best : Win;
+        }
         internal BoardLayout Layout;
-        internal bool Better { get { return Win >= 0 && Best > Win && Board.Length > 0; } }
+        internal bool Better { get { return Win >= 0 && (Best > Win || (Best==Win && OriginalTrials>0)) && Board.Length > 0; } }
         internal string Rate(bool recommended)
         {
-            double value = recommended && Better ? Best : Win;
+            double value = ShownRate(recommended);
+            if(value>99.9 && value<100) return ">99.9%";
             return value < 0 ? "—" : value.ToString("0.#", CultureInfo.InvariantCulture) + "%";
         }
         internal string DamageLabel
@@ -42,6 +54,8 @@ internal sealed class PveView
     }
 
     internal string Status = "opening", Key = "", Message = "";
+    internal string Reviewing = "";
+    internal bool ReviewError;
     internal bool Stale, ShowMessage, TargetPending, HealthReplayed;
     internal int ReportId;
     internal int Day, Samples, Tested, Selected, Count, TargetHp, AutoHp, BasisHp;
@@ -84,7 +98,9 @@ internal sealed class PveView
     internal Row Current { get { return Rows[Selected]; } }
     internal bool Busy { get { return Status == "running" || Status == "opening"; } }
     internal bool IsPage { get { return Key.Length != 0 && Count > 0; } }
-    internal bool CanFold { get { return Status == "idle" || (Status == "ready" && !Stale && !Projection && !ChangedTier && Samples >= 64); } }
+    internal bool CanReview { get { return Status=="ready" && ReportId>0 && !Stale && !ChangedTier &&
+        !Adjusting && Current!=null && (Current.Review=="verify" || Current.Review=="seek"); } }
+    internal bool CanFold { get { return Status == "idle" || (Status == "ready" && !CanReview && !Stale && !Projection && !ChangedTier && Samples >= 64); } }
     private bool armed = true;
 
     internal void Disarm() { armed = false; }
@@ -95,6 +111,9 @@ internal sealed class PveView
     {
         string prior = Key;
         bool firstResult = Status != "ready";
+        int priorReport=ReportId;
+        Reviewing=Clean(packet["reviewing"]);
+        ReviewError=(bool?)packet["reviewError"]==true;
         bool wasFormation = IsFormation;
         IsFormation = Clean(packet["mode"]) == "formation";
         TargetHp = (int?)packet["targetHp"] ?? 0;
@@ -130,6 +149,13 @@ internal sealed class PveView
                     Curve = IsFormation ? ReadCurve(item["curve"] as JArray) : null,
                     Number = n, Name = Clean(item["name"]), Health = (int?)item["hp"] ?? 0,
                     Samples = (int?)item["samples"] ?? Samples, Wins = (int?)item["wins"] ?? -1,
+                    Review=Clean(item["review"]), Searched=(bool?)item["searched"]==true,
+                    BestWins=(int?)item["bestWins"] ?? -1,
+                    OriginalTrials=(int?)item["originalAudit"]?["samples"] ?? 0,
+                    OriginalWins=(int?)item["originalAudit"]?["wins"] ?? 0,
+                    AuditTotal=(int?)item["audit"]?["samples"] ?? 0,
+                    AuditWins=(int?)item["audit"]?["wins"] ?? 0,
+                    AuditDraws=(int?)item["audit"]?["draws"] ?? 0,
                     Win = Rate(item["win"]), Best = Rate(item["best"]),
                     Gain = Clean(item["gain"]),
                     ReasonCode = Clean(item["reasonCode"]),
@@ -153,6 +179,9 @@ internal sealed class PveView
         // must preserve the row the player selected for comparison.
         if (IsFormation && (changed || firstResult) && Status == "ready" && !Stale && recommended >= 0)
             Selected = recommended;
+        int focus=(int?)packet["focus"] ?? 0;
+        if(Status=="ready" && !Stale && ReportId!=priorReport && focus>=1 && focus<=3 && Rows[focus-1]!=null)
+            Selected=focus-1;
         bool send = armed && Status == "info" && IsPage;
         armed = false;
         if (!send) return null;
@@ -190,13 +219,14 @@ internal sealed class PveView
         {
             if (Stale) return "调整前战报";
             if (TargetPending) return "按新血量计算";
-            if (Busy) return "正在模拟";
+            if (Busy) return Reviewing=="verify"?"锁定所选方案":Reviewing=="seek"?"比较新组合":"正在模拟";
             if (ChangedTier) return "上次 "+Tested+" 套\n待重新模拟";
             if (Projection && HealthReplayed) return "血量联动已复算\n每套 "+Samples+" 场";
             if (Projection) return BasisHp+" 血轨迹\n"+Samples+" 场估算";
             if (Status == "error") return "暂不可用";
             if (Status != "ready") return "手动模拟";
-            if (Rosters>0) return Rosters+"阵容 · "+Tested+"站位\n每套复测 "+Samples+" 场";
+            if (Current!=null && Current.Audited) return "本阵已验证\n"+Current.AuditTotal+" 场";
+            if (Rosters>0) return Rosters+"阵容 · "+Tested+"站位\n每套已测 "+(Current!=null && Current.Samples>0?Current.Samples:Samples)+" 场";
             return (Tested > 0 ? "初筛 " + Tested + " 套\n" : "") +
                 (Samples > 0 ? "每套 " + Samples + " 场" : "已完成");
         }
