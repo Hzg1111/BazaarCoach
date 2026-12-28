@@ -28,6 +28,7 @@ from card_stats import _record
 import placements
 from reference_probe import ReferenceCache
 import simulation
+import shop_compare
 import review_trials
 
 
@@ -48,6 +49,7 @@ def _idle():
 def _counts(result):
     """A search cap, distinct layouts and distinct sets of cards can all differ."""
     return dict(limit=result.get("limit", 0), tested=result["tested"],
+                microTested=result.get("microTested", 0), microTotal=result.get("microTotal", 0),
                 boardStart=result.get("boardStart", 0), boardEnd=result.get("boardEnd", 9),
                 rosters=result.get("rosters", result["tested"]))
 
@@ -246,6 +248,10 @@ def _formation_summary(info, result, selected=None):
     base = data.get("base")
     if not valid(base) or base.get("id") != 0:
         raise ValueError("原位缺少完整的战斗对照，暂不推荐调整")
+    def tradeoff(pick):
+        # Saturated references cannot price the loss of the last control item.
+        # Keep the faster option visible without inferring PvP value from DPS.
+        return pick.get("lostControl") and pick["wins"] == base["wins"] == data["n"]
     groups = {g["name"]: g for g in data["groups"]}
     projected = result.get("basisHp",info["targetHp"]) != info["targetHp"]
     measured = projected and damage_timeline.requires_battle(data)
@@ -270,10 +276,10 @@ def _formation_summary(info, result, selected=None):
                 continue
             # Do not promote faster target kills that cost reference fights.
             safe = [r for r in choices if r["wins"] >= base["wins"] and output(r) >= output(base)]
-            stable = [r for r in safe if r.get("stable") is True]
+            stable = [r for r in safe if r.get("stable") is True and not tradeoff(r)]
             perfect = [r for r in choices if r["kills"] == samples] if result.get("_seeking") else []
             pick = max(perfect or stable or safe or choices, key=lambda r: (output(r), r["wins"]))
-        if pick is base or (pick.get("stable") is True and pick["wins"] >= base["wins"]
+        if pick is base or (pick.get("stable") is True and not tradeoff(pick) and pick["wins"] >= base["wins"]
                             and output(pick) > output(base)):
             candidates[row["index"]] = pick
         if selected is not None:
@@ -298,7 +304,10 @@ def _formation_summary(info, result, selected=None):
                 parts.append(f"比原位{'快' if diff > 0 else '慢'} {abs(diff):g} 秒")
             elif not kills and dealt != base["damage"]:
                 parts.append(f"伤害 {dealt-base['damage']:+g}")
-            if pick["wins"] < base["wins"]:
+            if tradeoff(pick):
+                row["reasonCode"] = "risk"
+                parts.insert(0, "换阵失去"+pick["lostControl"]+"，两套打参考怪都全胜，仅作对照")
+            elif pick["wins"] < base["wins"]:
                 row["reasonCode"] = "risk"
                 parts.append("参考野怪胜场下降")
             elif output(pick) > output(base) and pick.get("stable") is not True:
@@ -328,6 +337,8 @@ def _cache_formation(info, result):
     """Keep only the displayed lineups and full seed traces in this process."""
     selected = {}
     report = _formation_summary(info, result, selected)
+    if result.get("shop"):
+        report["shop"] = result.pop("shop")
     samples = report["samples"]
     if not all(damage_timeline.validate(pick.get("timelines"), samples) for pick in selected.values()):
         report["message"] = "延长模拟数据不完整，只显示原始成绩"
@@ -376,6 +387,9 @@ def _summary(info, result):
         row.update(win=base["win_pct"], wins=base["wins"], samples=result["samples"],
                    reasonCode=entry.get("reasonCode", ""),
                    best=base["win_pct"], reason=entry.get("reason") or "保留原位")
+        row["combatXp"] = entry.get("combatXp")
+        row["originalPve"] = review_trials.progress_info(base.get("pve"), row["combatXp"])
+        row["pve"] = row["originalPve"]
         # Only the engine's paired comparison may recommend a different board.
         chosen = results.get(entry.get("recommended"))
         if not chosen or not _usable(chosen):
@@ -383,6 +397,7 @@ def _summary(info, result):
             row["reason"] = "推荐结果未核实，暂不建议调整"
         else:
             row["layout"] = _layout(result, chosen)
+            row["pve"] = review_trials.progress_info(chosen.get("pve"), row["combatXp"])
             if "_boards" in result:
                 row.update(_layoutId=chosen["id"], bestWins=chosen["wins"])
             if chosen["id"]:
@@ -405,6 +420,7 @@ class Bridge:
         self.review = None
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.task = None
+        self.validation = None
         self.projecting = None
         self.projections = {}
         self.references = None
@@ -415,6 +431,7 @@ class Bridge:
         self.info = self.output = _idle()
 
     def _cancel(self):
+        self._stop_validation()
         self.reviews = review_trials.Reviews()
         self.review = None
         self.cached = None
@@ -432,6 +449,65 @@ class Bridge:
         if self.wake is not None:
             future.add_done_callback(lambda _: self.wake())
         return future
+
+    def _stop_validation(self):
+        if self.validation is not None:
+            _, cancel, _, future = self.validation
+            cancel.set()
+            future.cancel()
+            self.validation = None
+
+    def _validate(self, state, token, request, cancel, progress):
+        def current():
+            if cancel.is_set():
+                return False
+            try:
+                return _token(_snapshot(self.path, self.session)) == token
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                return False
+        def publish(n):
+            progress[0] = n
+            if self.wake:
+                self.wake()
+        return review_trials.verify(state, request, current, progress=publish)
+
+    def _with_validation(self):
+        """Publish a ready report first. Only one extra monster can run at a time."""
+        if (self.output["status"] != "ready" or self.output["mode"] != "pve"
+                or self.requested != self.token or self.dragging):
+            self._stop_validation()
+            return self.output
+        if self.validation is not None:
+            req, _, _, future = self.validation
+            if future.done():
+                self.validation = None
+                # Old packets may still be held by the stdout change detector.
+                updated = dict(self.output, rows=[dict(r) for r in self.output["rows"]])
+                try:
+                    self.reviews.apply(updated, req, future.result())
+                except Exception:
+                    row = next(r for r in updated["rows"] if r["index"]==req.index)
+                    row["auditFailed"] = True
+                self.output = updated
+        pending = [r["index"] for r in self.output["rows"]
+                   if r.get("samples")==simulation.DEFAULTS["samples"] and r.get("review")=="verify"
+                   and not r.get("audit") and not r.get("auditFailed")]
+        if not pending:
+            return self.output
+        if self.validation is None:
+            # The HUD opens on the third option. Finish it before either other
+            # one. A foreground action can interrupt at the next small batch.
+            req = self.reviews.request(self.output, 3 if 3 in pending else pending[0])
+            if not req:
+                return self.output
+            cancel, progress = Event(), [0]
+            future = self._submit(self._validate, self.state, self.token, req, cancel, progress)
+            self.validation = req, cancel, progress, future
+        req, _, progress, _ = self.validation
+        return dict(self.output, rows=[
+            dict(r, verifying=progress[0] if r["index"]==req.index else -1,
+                 verifyTotal=review_trials.TRIALS) if r["index"] in pending else r
+            for r in self.output["rows"]])
 
     def _stop_projection(self):
         if self.projecting is not None:
@@ -505,6 +581,13 @@ class Bridge:
                                      target_hp=target_hp, current=current, timeline=target_hp is not None)
         if review:
             result["_seeking"] = True
+        elif target_hp and result.get("_packet") and shop_compare.offers(state) and current():
+            try:
+                result["shop"] = shop_compare.compare(state,result,target_hp,current,_layout)
+            except battle_engine.Superseded:
+                raise
+            except (ValueError,KeyError,TypeError,OSError) as exc:
+                result.setdefault("warnings",[]).append("商店方案计算失败，显示持有阵容 · "+type(exc).__name__)
         return dict(result, limit=result.get("limit", limit))
 
     def _observe(self, active=False):
@@ -524,9 +607,11 @@ class Bridge:
         self.dragging = bool(self.event and not _settled(state)
                              and _event(state, check_board=False) == self.event)
         if self.dragging:
+            self._stop_validation()
             self.stamp = stamp
             return
         if token != self.token:
+            self._stop_validation()
             event = _event(state)
             if event != self.event:
                 self._cancel()
@@ -596,6 +681,7 @@ class Bridge:
                 return dict(self.output, seq=self.state["seq"])
             if limit is None:
                 limit = 64 if refine else simulation.DEFAULTS["limit"]
+            self._stop_validation()
             cancel = Event()
             if not self.references or self.references[0] != self.token:
                 self.references = self.token, ReferenceCache()
@@ -663,7 +749,7 @@ class Bridge:
             return dict(self.output, status="running", seq=self.state["seq"],
                         stale=(self.requested or token) != self.token,
                         reviewing=phase, message=message)
-        return dict(self.output, seq=self.state["seq"],
+        return dict(self._with_validation(), seq=self.state["seq"],
                     stale=bool(self.requested and self.requested != self.token))
 
 

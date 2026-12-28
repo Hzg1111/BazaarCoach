@@ -130,6 +130,19 @@ def swap_budget(count):
     return 3 + extra_slots(count)
 
 
+def adjacent_trials(boards):
+    """Protect each immediate neighbor exchange from noisy two-run probes."""
+    original = tuple(k for k, _ in boards[0])
+    orders = set()
+    for j in range(1, len(original)):
+        orders.add(original[:j-1] + (original[j], original[j-1]) + original[j+1:])
+    for i, board in enumerate(boards):
+        order = tuple(k for k, _ in board)
+        if order in orders:
+            yield i
+            orders.remove(order)
+
+
 def diverse(ranked, families, budget, *, priority=()):
     """Use each changed roster once. Rotate damage sources before supports.
 
@@ -197,7 +210,7 @@ def include_copies(selected, peers):
 
 def compare(run, names, enemies, samples, probe, seed, preview,
             weapon_counts, review_boards, source_names, *, timeline=False, profile_hp=None, families=None,
-            packet=None, bound=None, probe_seed=None, peers=None, seeking=False):
+            packet=None, bound=None, probe_seed=None, peers=None, seeking=False, protect_adjacent=False):
     """Shortlist for both damage and survival, using only owned equipment."""
     count = len(names)
     target = len(enemies)
@@ -261,12 +274,14 @@ def compare(run, names, enemies, samples, probe, seed, preview,
         if swap:
             selected.update(diverse(fast, families, swap_budget(count), priority=priority))
         else:
-            selected.update(diverse(fast, None, 2 + int(count>128), priority=priority))
+            selected.update(diverse(fast, None, 2 + extra_slots(count), priority=priority))
     for group in _weapon_groups(weapon_counts, count):
         ids = set(group["indices"]) & field.keys()
         if ids and not ids.intersection(selected):
             selected.add(min(ids, key=rank))
 
+    if protect_adjacent or count >= 512:
+        selected.update(i for i in adjacent_trials(review_boards) if i in field)
     selected.update(i for i in include_copies(sorted(selected), peers) if i in field)
     validation_seed = seed + 1013904223
     batch = dict(pairs=[[i,target] for i in sorted(selected)], samples=samples,

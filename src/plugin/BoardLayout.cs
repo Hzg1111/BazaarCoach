@@ -10,6 +10,19 @@ internal sealed class BoardLayout
     internal sealed class Card
     {
         internal int From, To, Width, Source;
+        internal int CdBefore, CdAfter, HitBefore, HitAfter;
+        internal bool Purchased;
+        internal string Change
+        {
+            get
+            {
+                var fmt=System.Globalization.CultureInfo.InvariantCulture;
+                string cd=CdBefore==CdAfter?"":"冷却 "+(CdBefore/1000d).ToString("0.##",fmt)+"→"+
+                            (CdAfter/1000d).ToString("0.##",fmt)+"秒";
+                string hit=HitBefore==HitAfter?"":"伤害 "+HitBefore+"→"+HitAfter;
+                return cd.Length==0?hit:hit.Length==0?cd:cd+"  "+hit;
+            }
+        }
         internal string Name, Short, Tier, Enchant, Template;
         internal bool Changed { get { return From != To; } }
         internal string Caption
@@ -75,6 +88,9 @@ internal sealed class BoardLayout
                 Name=Label(item["name"]), Short=Label(item["short"]),
                 Tier=Label(item["tier"]), Enchant=Label(item["enchant"]),
                 From=Number(item["from"],-2), To=Number(item["to"],-2),
+                CdBefore=Number(item["cdBefore"],0), CdAfter=Number(item["cdAfter"],0),
+                HitBefore=Number(item["hitBefore"],0), HitAfter=Number(item["hitAfter"],0),
+                Purchased=(bool?)item["purchased"]==true,
                 Source=Number(item["source"],-1), Width=Number(item["width"],0)
             };
             if(card.Name.Length==0 || card.Short.Length==0 || card.Width<1 || card.Width>3 ||

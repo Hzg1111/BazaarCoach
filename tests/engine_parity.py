@@ -51,6 +51,15 @@ def run(dll, fixtures, phases):
 
             def batch(request):
                 rows = execute(request)
+                # Older workers have no optional reward telemetry. Check it
+                # against the paired outcomes, then compare every shared field.
+                if request.get("pveStats"):
+                    for row in rows:
+                        progress = row.pop("pve", None)
+                        if progress is not None:
+                            assert set(progress)=={"wonMs","peak","fraction"}
+                            assert (progress["wonMs"]>0)==("W" in row["outcomes"])
+                            assert progress["peak"]>=0 and 0<=progress["fraction"]<=1
                 # simulation._track_coverage merges earlier warnings into these rows.
                 trace["batches"].append(deepcopy((request, rows)))
                 return rows

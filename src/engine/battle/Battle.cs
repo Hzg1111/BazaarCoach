@@ -118,7 +118,7 @@ sealed class Side
 
 sealed record Trial(int Win, int Ms, int Hp, int EnemyHp, int Shield, int Crits, int Storm,
                     long Offense, long Defense, string[] Unsupported, string Error = null, int OpeningEnemyHp = 0,
-                    IReadOnlyList<long> Timeline = null);
+                    IReadOnlyList<long> Timeline = null, int Missing = 0, double Fraction = 0);
 
 public sealed class Session
 {
@@ -315,7 +315,7 @@ public sealed class Session
     }
 
     private Trial Fight(int layout, int enemy, int seed, bool benchmark, bool timeline, long previewHp,
-                        int? targetHp)
+                        int? targetHp, bool pveStats)
     {
         Trial result = null;
         try
@@ -328,7 +328,9 @@ public sealed class Session
             // A passive target measures board damage alone. Do not credit sandstorm kills.
             var policy = benchmark ? rules with {MaxCombatMs=30000, SandstormDamageStartMs=31000,
                                                  SandstormWarningMs=31000, TrainingTimeline=timeline} : rules;
-            var combat = new CombatEngine(Context(p,e), policy, seed) { CaptureInteractions = false };
+            var combat = new CombatEngine(Context(p,e), policy, seed) {
+                CaptureInteractions = false, TrackOpponentLoss = pveStats
+            };
             var r = combat.Run();
             // Freeze all score fields before continuing. Only the timeline list
             // remains live while queued damage plays out after a training kill.
@@ -336,7 +338,8 @@ public sealed class Session
                 p.Health, e.Health, p.Shield, r.PlayerCrits, r.ReachedSandstorm ? 1 : 0,
                 CombatEngine.Offense(r.PlayerOutput), CombatEngine.Defense(r.PlayerOutput),
                 r.Coverage.Unsupported_.Keys.ToArray(), OpeningEnemyHp: combat.OpeningOpponentHealth,
-                Timeline: combat.DamageTimeline);
+                Timeline: combat.DamageTimeline, Missing: combat.PeakMissingHealth,
+                Fraction: combat.PeakMissingFraction);
             if (timeline)
             {
                 combat.ContinueTrainingTimeline(previewHp);
@@ -359,9 +362,23 @@ public sealed class Session
 
     private object Batch(JObject args)
     {
+        // Fresh copies only. These opening values describe the selected cards,
+        // not temporary buffs acquired during a particular random fight.
+        if (args["inspect"] is JArray indices)
+            return indices.Values<int>().Distinct().Select(index => {
+                var side = player.Build(true, layouts[index]);
+                var engine = new CombatEngine(Context(side, enemies[^1].Build(false)), rules, 1);
+                engine.FoldAurasForInspection();
+                return new {layout=index, unsupported=Array.Empty<string>(),
+                    stats=side.BoardCards.Select(c => new {
+                        slot=(int)c.LeftSocketId, cd=CombatEngine.EffectiveCooldown(c,rules.FrameMs),
+                        damage=c.GetAttributeValue(CA.DamageAmount) ?? 0
+                    }).ToArray()};
+            }).ToArray();
         int samples = (int)args["samples"], seed = (int)args["seed"];
         bool benchmark = (bool?)args["benchmark"] == true;
         bool timeline = benchmark && (bool?)args["timeline"] == true;
+        bool pveStats = !benchmark && (bool?)args["pveStats"] == true;
         long previewHp = timeline && args["previewHp"]?.Type == JTokenType.Integer ? (long)args["previewHp"] : 0;
         var pairs = args["pairs"].ToObject<int[][]>();
         int? targetHp = null;
@@ -373,11 +390,12 @@ public sealed class Session
             targetHp = (int)hp;
         }
         var all = new Trial[checked(samples * pairs.Length)];
-        Parallel.For(0, all.Length, new ParallelOptions {MaxDegreeOfParallelism = Lanes},
+        int lanes = (bool?)args["background"] == true ? Math.Min(2, Lanes) : Lanes;
+        Parallel.For(0, all.Length, new ParallelOptions {MaxDegreeOfParallelism = lanes},
             i => {
                 var pair = pairs[i / samples];
                 all[i] = Fight(pair[0],pair[1],unchecked(seed + (i % samples) * 7919 + (benchmark ? 0 : pair[1] * 1000003)),
-                               benchmark, timeline && !enemies[pair[1]].Monster, previewHp, targetHp);
+                               benchmark, timeline && !enemies[pair[1]].Monster, previewHp, targetHp, pveStats);
             });
         return pairs.Select((pair,i) => {
             var trials = all.AsSpan(i*samples,samples).ToArray();
@@ -398,6 +416,25 @@ public sealed class Session
                 unsupported = trials.SelectMany(t => t.Unsupported).Distinct().Take(12).ToArray(),
                 errors = trials.Select(t => t.Error).Where(e => e != null).Distinct().Take(3).ToArray()
             };
+            if (pveStats)
+            {
+                long wonMs = 0;
+                int peak = 0;
+                double fraction = 0;
+                foreach (var t in trials)
+                {
+                    // The recorded duration counts the first frame at t=0 too.
+                    if (t.Win == 1) wonMs += t.Ms + rules.FrameMs;
+                    else if (t.Win == 0 || t.Win == -1)
+                    {
+                        peak = Math.Max(peak,t.Missing);
+                        fraction = Math.Max(fraction,t.Fraction);
+                    }
+                }
+                var details = JObject.FromObject(row);
+                details["pve"] = JObject.FromObject(new { wonMs, peak, fraction });
+                return (object)details;
+            }
             if (!timeline || enemies[pair[1]].Monster) return (object)row;
             var output = JObject.FromObject(row);
             output["timelines"] = JArray.FromObject(trials.Select(t => t.Timeline));
@@ -422,7 +459,7 @@ public sealed class Session
                     current = new Session(obj,catalog);
                     if (catalog.Count>512) catalog.Clear();
                     Console.WriteLine(JsonConvert.SerializeObject(new {ready=true, warnings=current.warnings,
-                        templateCache=1, cached=catalog.Count}));
+                        templateCache=1, cached=catalog.Count, inspect=1}));
                 }
                 else Console.WriteLine(JsonConvert.SerializeObject(current.Batch(obj)));
             }

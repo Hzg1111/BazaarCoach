@@ -16,6 +16,7 @@ internal sealed partial class PveHud
     private readonly RawImage[] pictures=new RawImage[10];
     private readonly CardThumbnails thumbnails=new CardThumbnails();
     private Text layoutTitle, moveHint;
+    private string restingTitle, restingHint;
     private BoardLayout shownLayout;
     private BoardLayout.Card inspected;
 
@@ -73,7 +74,10 @@ internal sealed partial class PveHud
     private void SetMoveHint()
     {
         moveHint.color=inspected==null?Soft:Light;
-        moveHint.text=inspected!=null?inspected.Caption:"悬停查看牌名和格位";
+        string change=inspected==null?"":inspected.Change;
+        layoutTitle.text=change.Length==0?restingTitle:inspected.To+"格 "+inspected.Short;
+        moveHint.fontSize=change.Length>18?11:13;
+        moveHint.text=inspected==null?restingHint:change.Length==0?inspected.Caption:change;
     }
 
     private void ColorTile(CoachFace tile,BoardLayout.Card item)
@@ -92,6 +96,7 @@ internal sealed partial class PveHud
         bool visible=slot>=shownLayout.Start && slot<=shownLayout.End && (item==null || item.To==slot);
         tile.gameObject.SetActive(visible);
         badgePlates[slot].gameObject.SetActive(false);
+        badges[slot].color=Light;
         var label=captions[slot];
         var image=pictures[slot];
         image.gameObject.SetActive(false);
@@ -114,6 +119,7 @@ internal sealed partial class PveHud
             return;
         }
         ColorTile(tile,item);
+        ShopBadge(slot,item);
         label.color=Body;
         string name=item.Short;
         if(item.Width==1 && name.Length>2 && !char.IsSurrogatePair(name,1))
@@ -128,6 +134,7 @@ internal sealed partial class PveHud
         shownLayout=null;
         inspected=null;
         foreach(var image in pictures) if(image!=null) image.texture=null;
+        foreach(var image in offerArt) if(image!=null) image.texture=null;
         thumbnails.Clear();
     }
 
@@ -136,6 +143,15 @@ internal sealed partial class PveHud
         if(shownLayout==null || !comparison.gameObject.activeInHierarchy) return;
         if(!thumbnails.Pending && !thumbnails.CheckLive(Time.unscaledTime)) return;
         thumbnails.Tick(Time.unscaledTime);
+        if(ShopVisible)
+            for(int i=0;i<3;i++)
+            {
+                var texture=thumbnails.At(10+i);
+                var picture=offerArt[i];
+                if(texture==picture.texture) continue;
+                picture.texture=texture;
+                picture.gameObject.SetActive(texture!=null);
+            }
         for(int i=0;i<10;i++)
         {
             var image=pictures[i];
@@ -148,6 +164,7 @@ internal sealed partial class PveHud
                     image.texture=null;
                     image.gameObject.SetActive(false);
                     badgePlates[i].gameObject.SetActive(false);
+                    ShopBadge(i,shownLayout.After[i]);
                     captions[i].gameObject.SetActive(true);
                 }
                 continue;
@@ -170,12 +187,22 @@ internal sealed partial class PveHud
             captions[i].gameObject.SetActive(false);
             image.gameObject.SetActive(true);
             bool hasEnchant=!String.IsNullOrEmpty(item.Enchant) && item.Enchant!="None";
+            if(ShopBadge(i,item)) continue;
             if(hasEnchant)
             {
                 badges[i].text=item.Enchant.Substring(0,char.IsSurrogatePair(item.Enchant,0)?2:1);
                 badgePlates[i].gameObject.SetActive(true);
             }
         }
+    }
+
+    private bool ShopBadge(int slot,BoardLayout.Card item)
+    {
+        if(shopRoot==null || !shopRoot.gameObject.activeSelf || item.From>=0) return false;
+        badges[slot].text=item.Purchased?"店":"仓";
+        badges[slot].color=item.Purchased?Light:Green;
+        badgePlates[slot].gameObject.SetActive(true);
+        return true;
     }
 
     private static string LayoutTitle(PveView v)
@@ -199,7 +226,9 @@ internal sealed partial class PveHud
         comparison.gameObject.SetActive(show);
         if(!show) { ReleaseBoard(); return false; }
         comparison.anchoredPosition=new Vector2(10,-top);
-        layoutTitle.text=LayoutTitle(view);
+        layoutTitle.text=restingTitle=LayoutTitle(view);
+        restingHint=view.MicroTotal>0 && !view.Stale
+            ?"单步微调 "+view.MicroTested+"/"+view.MicroTotal+"  ·  悬停看变化":"悬停查看牌名和格位";
         layoutTitle.color=view.Stale?Orange:layoutTitle.text=="优化后站位"?Light:Soft;
         for(int i=0;i<10;i++)
         {

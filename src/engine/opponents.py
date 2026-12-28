@@ -9,6 +9,11 @@ import client_text
 from card_stats import _record
 
 
+# Combat grants are deltas on top of the resolved item tier, before auras.
+# SellPrice and Tiny describe the actual item and are absolute values.
+_MONSTER_BONUSES = frozenset(("DamageAmount", "ShieldApplyAmount", "RegenApplyAmount", "AmmoMax"))
+
+
 def _unknown(index):
     return dict(name=f"未识别的第{index}项", index=index, hp=0, hero="Common",
                 attrs={}, monster=True, cards=[], unknown=True)
@@ -48,16 +53,28 @@ def _monster(template, index, warnings):
                     label = dict(Bronze="铜", Silver="银", Gold="金", Diamond="钻石", Legendary="传说")
                     estimates.append(f"{name}缺{label[tier]}级数据，按{label[lowest]}级估算")
                     tier = lowest
+                # Some legendary cards retain an obsolete Diamond definition.
+                # Live monster grants still respect the card's starting tier.
+                floor = data.get("StartingTier")
+                if (floor in card_stats._TIERS and floor in data["Tiers"]
+                        and card_stats._TIERS.index(tier) < card_stats._TIERS.index(floor)):
+                    tier = floor
                 slot = 0
                 if category != "Skill":
                     slot = int(re.fullmatch(r"Socket_([0-9])", item["SocketId"])[1])
+                overrides, gains = {}, {}
+                for field, value in (item.get("Attributes") or {}).items():
+                    dest = gains if category == "Item" and field in _MONSTER_BONUSES else overrides
+                    dest[field] = value
                 cards.append(dict(id=f"e{index}-{len(cards)}", template=key, type=category, slot=slot,
                                   tier=tier, enchant=item.get("EnchantmentType"),
-                                  overrides=item.get("Attributes") or {}, gains={}))
+                                  overrides=overrides, gains=gains))
         if (player.get("Stash") or {}).get("Items") or player.get("Effects") or encounter.get("BoardOverride"):
             warnings.append(f"第{index}项另有未支持的仓库或额外效果，跳过该项。")
             return _unknown(index)
+        xp = encounter.get("RewardCombatXp")
         return dict(name=preset["InternalName"], index=index, hp=hp, attrs=attrs,
+                    combatXp=xp if type(xp) is int and xp>=0 else None,
                     hero="Common", monster=True, cards=cards, unknown=False, estimate=" · ".join(estimates))
     except (sqlite3.Error, ValueError, TypeError, KeyError, AttributeError, StopIteration):
         warnings.append(f"第{index}项无法核实野怪预设，跳过该项。")

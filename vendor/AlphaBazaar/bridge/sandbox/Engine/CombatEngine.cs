@@ -297,6 +297,11 @@ public sealed partial class CombatEngine
 
     // Read-only observation at the first fold, before any opening procs deal damage.
     public int OpeningOpponentHealth { get; private set; }
+    // The reward track keeps high water marks even after a heal. Only PvE
+    // finalists opt in. No per-frame samples, event lists or extra fights.
+    internal bool TrackOpponentLoss { get; init; }
+    internal int PeakMissingHealth { get; private set; }
+    internal double PeakMissingFraction { get; private set; }
     internal List<long>? DamageTimeline { get; }
     // Batched scores need the damage ledger and coverage, but no event graph.
     // Offline timing probes still capture interactions even in summary mode.
@@ -3607,6 +3612,14 @@ public sealed partial class CombatEngine
                                       int before, int after, CardInstance? source)
     {
         if (before == after) return;
+        if (TrackOpponentLoss && type == EPlayerAttributeType.Health &&
+            ReferenceEquals(side, _opponent) && after < before)
+        {
+            int maximum = side.EffectiveHealthMax;
+            int missing = maximum - Math.Max(0, after);
+            PeakMissingHealth = Math.Max(PeakMissingHealth, missing);
+            PeakMissingFraction = Math.Max(PeakMissingFraction, (double)missing / maximum);
+        }
         _aurasStale = true;
         if (!AnyoneListensFor(typeof(TTriggerOnPlayerAttributeChanged))) return;
 

@@ -15,7 +15,7 @@ internal sealed class CardThumbnails
         internal float RetryAt;
     }
     private readonly Dictionary<string,Entry> byTemplate=new Dictionary<string,Entry>();
-    private readonly string[] wanted=new string[10];
+    private readonly string[] wanted=new string[13];
     private readonly CardArtSource source=new CardArtSource();
     private static readonly RenderTextureFormat[] ColorFormats={
         RenderTextureFormat.RGB111110Float, RenderTextureFormat.RGB565

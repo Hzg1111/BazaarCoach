@@ -60,18 +60,27 @@ def verify_preset(cs, encounter, enemy, counts):
     require(len(raw) == len(enemy["cards"]), "Incomplete monster board")
     for (kind, original), actual in zip(raw, enemy["cards"]):
         tier = original["Tier"]
-        table = cs._record(original["TemplateId"])["Tiers"]
+        spec = cs._record(original["TemplateId"])
+        table = spec["Tiers"]
         if tier not in table:
             tier = next(t for t in cs._TIERS if t in table)
             require(enemy.get("estimate"), "Missing tier correction warning")
             counts["tier_floor"] += 1
+        floor = spec.get("StartingTier")
+        if floor in table and cs._TIERS.index(tier) < cs._TIERS.index(floor):
+            tier = floor
+            counts["tier_floor"] += 1
+        raw_attributes = original.get("Attributes") or {}
+        direct = {k:v for k,v in raw_attributes.items() if k in ("Tiny", "SellPrice") or kind!="Item"}
+        bonus = {k:v for k,v in raw_attributes.items() if k not in direct}
         expected = (original["TemplateId"], tier, original.get("EnchantmentType"),
-                    original.get("Attributes") or {}, int(original.get("SocketId", "Socket_0").split("_")[-1]))
+                    direct, bonus, int(original.get("SocketId", "Socket_0").split("_")[-1]))
         require(actual["type"] == kind and expected == tuple(actual[k] for k in
-                ("template", "tier", "enchant", "overrides", "slot")), f"Lost {kind} attributes")
+                ("template", "tier", "enchant", "overrides", "gains", "slot")), f"Review {kind} attributes")
         counts[kind] += 1
         counts["enchanted"] += bool(actual["enchant"])
         counts["overrides"] += bool(actual["overrides"])
+        counts["bonuses"] += bool(actual["gains"])
 
 
 def profile(db, kind, day):
@@ -108,6 +117,29 @@ def controls(db, cs, engine, opponents, encounters):
     """Counterfactual tests. Within a pair the target, slot index, board and seed stay fixed."""
     by_name = {c["InternalName"]: key for key, c in encounters.items()}
     changes = {}
+    from timing_combat import run
+    # Opening values recorded independently of the monster template loader.
+    expected = {
+        "[Jungle Expedition] Qomatz": {"Philosopher's Stone": {"RegenApplyAmount":53, "PoisonApplyAmount":53}},
+        "Eight Arm Davvy (Monster)": {"Octopus":{"DamageAmount":98}},
+        "Lord Arken": {"Vitality Potion":{"AmmoMax":3,"Ammo":3}},
+        "Trashtown Mayor": {"Temporary Shelter":{"ShieldApplyAmount":441}, "Dog":{"DamageAmount":351}},
+        "Loan Shark": {"Cash Cannon":{"DamageAmount":62}},
+        "Thug": {"Pawn Shop":{"SellPrice":138}, "Thieves Guild Medallion":{"SellPrice":12}},
+    }
+    state, layouts = profile(db, "survival", 9)
+    packets = []
+    for name in expected:
+        monster = opponents._monster(by_name[name], 1, [])
+        packets.append(dict(engine.request(state,layouts,[monster],[]),limit=50,layoutIndex=0,
+                            inspectEnemy=["RegenApplyAmount","PoisonApplyAmount","DamageAmount",
+                                          "ShieldApplyAmount","AmmoMax","SellPrice"]))
+    for (name, items), result in zip(expected.items(), run(engine,packets), strict=True):
+        actual = {c["name"]:c for c in result["inventory"].values()}
+        for card, attrs in items.items():
+            for attr, amount in attrs.items():
+                require(actual[card][attr]==amount, (name,card,attr,amount,actual[card]))
+    print("Opening card bonuses, ammo refill, poison enchant and sale price passed")
 
     def compare(name, day, variants):
         state, layouts = profile(db, "weapons", day)
@@ -135,7 +167,7 @@ def controls(db, cs, engine, opponents, encounters):
         ("no_shiny", lambda f, c: c["Weights"].update(enchant=None)),
         ("no_skill", lambda f, c: f["cards"].remove(c["Workout Routine"]))])
     compare("Loan Shark", 6, [
-        ("no_override", lambda f, c: c["Cash Cannon"]["overrides"].pop("DamageAmount"))])
+        ("no_bonus", lambda f, c: c["Cash Cannon"]["gains"].pop("DamageAmount"))])
 
     # A cosmetic HP correction would not satisfy this one-shot threshold.
     # Use a single noncritical, one-ammo weapon before Thug gains more health.
@@ -150,7 +182,14 @@ def controls(db, cs, engine, opponents, encounters):
         rifle["attributes"] = dict(DamageAmount=damage)
         packet = engine.request(state, layouts, [thug], [])
         with engine.worker(packet, []) as call:
-            row, = call(dict(pairs=[[0, 0]], samples=16, seed=41813+10*65537))
+            row, = call(dict(pairs=[[0, 0]], samples=16, seed=41813+10*65537,pveStats=True))
+        progress=row["pve"]
+        if outcome=="L":
+            require(progress["wonMs"]==0 and progress["peak"]==5759 and
+                    abs(progress["fraction"]-5759/5760)<1e-7,("Peak loss before recovery",progress))
+        else:
+            require(progress["wonMs"]==(row["ms"]+50)*16 and progress["peak"]==0,
+                    ("Win timing",progress))
         require(not row["unsupported"] and not row["errors"] and row["opening_hp"] == 5760
                 and row["outcomes"] == outcome * 16, ("Thug HP threshold", damage, row))
         changes["thug_one_shot"][str(damage)] = dict(opening_hp=row["opening_hp"],

@@ -1,10 +1,11 @@
 using System;
+using System.Linq;
 using System.Threading.Tasks;
 using UnityEngine;
 using TheBazaar;
 using BazaarGameShared.Domain.Cards;
 
-// Resolve just the selected player's own items, on the Unity main thread.
+// Resolve held items and the visible shop selection on the Unity main thread.
 // No files, exports, screen captures, materials instantiated by the HUD or network clients.
 internal sealed class CardArtSource
 {
@@ -40,10 +41,11 @@ internal sealed class CardArtSource
             ItemController loader=null;
             foreach(var card in Data.Entities.Values)
             {
-                if(card==null || !ReferenceEquals(card.Owner,run.Player) ||
-                   card.Template==null || card.Type.ToString()!="Item") continue;
+                if(card==null || card.Template==null || card.Type.ToString()!="Item") continue;
                 string section=card.Section.ToString();
-                if(section!="Hand" && section!="Stash") continue;
+                bool held=ReferenceEquals(card.Owner,run.Player) && (section=="Hand" || section=="Stash");
+                if(!held && (card.TemplateId!=id || Data.CurrentState?.SelectionSet==null ||
+                    !Data.CurrentState.SelectionSet.Any(x=>x.ToString()==card.InstanceId.ToString()))) continue;
                 bool match=card.TemplateId==id;
                 if(match) requested=card.Template;
                 if(!match && loader!=null) continue;

@@ -381,6 +381,7 @@ def worker(packet, warnings, *, timeout=90):
             else:
                 cache.clear()
             warnings.extend(ready.get("warnings", []))
+            exchange.inspect = ready.get("inspect") == 1
             yield exchange
         finally:
             timer.cancel()

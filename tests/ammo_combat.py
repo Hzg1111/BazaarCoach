@@ -1,5 +1,6 @@
-"""Regression checks for pre-combat ammunition, auras and true permanent gains."""
+"""Regression checks for opening ammo, mid-fight enchantments, reload and auras."""
 import argparse
+from copy import deepcopy
 from functools import lru_cache
 from pathlib import Path
 import sys
@@ -93,7 +94,47 @@ def check(game, app, worker):
         c = card('Cannonball',2)
         return combat(packet([a,b,c], {'Shuriken':0,'Dive Weights':1}))
 
+    # Exercise the actual TActionCardEnchantRandom path. Use two targets so
+    # the enchanter cannot miss the weapon, and fix only the random draw.
+    # In a recorded fight Sparkler emptied at 8 s, gained Turbo at 12 s and
+    # never fired again through 24.5 s. An enchant is not a reload.
+    def bedazzled(name, tier, delay, limit, extra=False, **attrs):
+        weapon = dict(card(name, 0, Ammo=0, **attrs), tier=tier)
+        tool = dict(card('Bedazzler', 3, CooldownMax=delay), tier='Diamond')
+        items = [weapon, tool]
+        if extra:
+            # A real reload should still make the newly enchanted card usable.
+            items.append(card('Ramrod', 1, CooldownMax=14000))
+        p = deepcopy(packet(items))
+        action = p['templates'][tool['template']]['Abilities']['0']['Action']
+        assert action['$type'] == 'TActionCardEnchantRandom'
+        action['Enchantments'] = [opt for opt in action['Enchantments'] if opt['Enchantment']=='Turbo']
+        assert action['Enchantments']
+        return dict(p, limit=limit, inspectInventory=['Ammo','AmmoMax','HasteAmount'])
+
+    def enchant_cases():
+        results = run(engine, [
+            bedazzled('Sparkler','Bronze',12000,24550),
+            bedazzled('Sparkler','Bronze',6000,7000),
+            bedazzled('Shuriken','Gold',12000,22000),
+            bedazzled('Torpedo','Gold',12000,22000),
+            bedazzled('Dive Weights','Silver',12000,24000,CooldownMax=4000),
+            bedazzled('Sparkler','Bronze',12000,16000,extra=True),
+        ])
+        for test, (label, expected, capacity, left) in zip(results, [
+                ('empty Sparkler',6,2,0), ('partial Sparkler',3,2,1),
+                ('Shuriken',5,5,0), ('Torpedo',1,1,0), ('Dive Weights',14,4,0),
+                ('actual reload',9,2,1)
+        ], strict=True):
+            c = test['inventory']['Hand-0']
+            assert (c['HasteAmount'] or 0)>0, (label, 'Turbo never applied', c)
+            uses = [e['Ms'] for e in test['events'] if e['Kind']=='use' and
+                    e['Side']==0 and e['Slot']==0]
+            assert (len(uses),c['AmmoMax'],c['Ammo']) == (expected,capacity,left), (label,uses,c)
+        print("Passed Bedazzler: empty and partial ammo, Shuriken, Torpedo, Dive Weights, real Ramrod reload")
+
     try:
+        enchant_cases()
         empty = damage(0)
         assert empty==damage(17)==damage(50), "Ammo persisted as a damage offset"
         assert empty[0]!=empty[1] and empty[1][0][1]==147, empty[1][0]

@@ -14,6 +14,7 @@ import client_text
 import count_search
 import formation
 import placement_effects
+import tempo_search
 
 
 _WIDTH = {"Small": 1, "Medium": 2, "Large": 3}
@@ -1062,7 +1063,6 @@ def generate(state, limit=64, *, enemies=(), retry=None):
             # Expand each seed before any fight. Keep this out of _deepen's
             # roster counters: a second copy must not suppress a new link.
             indexed = {}
-            peers = {}
             candidates = {}
             def include(layout):
                 key = key_for(layout)
@@ -1076,15 +1076,23 @@ def generate(state, limit=64, *, enemies=(), retry=None):
                 for other, preferred in variants_for_layout:
                     if preferred:
                         include(other)
-                i = include(layout)
+                include(layout)
                 for other, _ in variants_for_layout:
-                    j = include(other)
-                    if i is not None and j is not None and i != j:
-                        peers.setdefault(i, []).append(j)
-                        peers.setdefault(j, []).append(i)
+                    include(other)
                 if len(candidates) >= limit:
                     break
             seen = candidates
+        seen = tempo_search.weave(state, original, widths, seen, key_for, limit, result)
+        if variants:
+            # Variants must not push required same-roster moves out of the
+            # budget. Re-index peers after interleaving the two streams.
+            indexed = {key_for(board): i for i, board in enumerate(seen)}
+            peers = {}
+            for i, layout in enumerate(seen):
+                for other, _ in _substitutions(layout, variants):
+                    j = indexed.get(key_for(other))
+                    if j is not None and i != j:
+                        peers.setdefault(i, []).append(j)
             result["peers"] = peers
     result["layouts"] = [[list(pair) for pair in layout] for layout in seen]
     result["exhaustive"] = total <= limit and not warnings

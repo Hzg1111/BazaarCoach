@@ -22,6 +22,7 @@ public sealed class PvePlugin : BaseUnityPlugin
     private ReleaseUpdates updates;
     private Key shortcut;
     private ConfigEntry<int> reportScale, searchLimit;
+    private ConfigEntry<string> panelFrame;
     private BaseUnityPlugin bpp;
     private string session, pendingKey;
     private int reviewRow, reviewId;
@@ -61,6 +62,7 @@ public sealed class PvePlugin : BaseUnityPlugin
         searchLimit=Config.Bind("Simulation","CandidateLimit",24,
             new ConfigDescription("站位和野怪模拟的候选上限，可在战报左下角切换。",
                 new AcceptableValueList<int>(PveView.Limits)));
+        panelFrame=Config.Bind("Display","PanelFrame","","记住面板位置、商店宽度和高度，双击边框复位。");
         reportScale=Config.Bind("Display","ReportScale",ReportSize.Default,
             new ConfigDescription("战报缩放百分比，点击标题栏的百分比恢复默认。Report size in percent.",
                 new AcceptableValueRange<int>(ReportSize.Min,ReportSize.Max)));
@@ -222,6 +224,7 @@ public sealed class PvePlugin : BaseUnityPlugin
         if(hud!=null) return;
         hud=new PveHud(Toggle,Refresh,Select,shortcut.ToString(),reportScale.Value,
             value => reportScale.Value=value, AdjustTarget, value => searchLimit.Value=value);
+        hud.RestoreFrame(panelFrame.Value,value=>panelFrame.Value=value);
         updates.Bind(hud);
     }
     private void Begin(JObject frame)
@@ -281,7 +284,7 @@ public sealed class PvePlugin : BaseUnityPlugin
         if(view!=null) { view.Disarm(); view.DraftHp=0; }
         if(hud!=null) hud.Hide();
         hiddenUntil=Time.unscaledTime+15f;
-        if(view==null || view.Status!="ready") Release();
+        if(view==null || view.Status!="ready" || view.PendingChecks) Release();
     }
     private void Select(int index)
     {
@@ -317,7 +320,7 @@ public sealed class PvePlugin : BaseUnityPlugin
     }
     private void Refresh()
     {
-        if(!shown || view==null || view.Busy || view.Adjusting || pendingTicket!=0) return;
+        if(!shown || view==null || view.Busy || view.Checking || view.Adjusting || pendingTicket!=0) return;
         try
         {
             if(view.CanFold || !Available()) { Hide(); return; }

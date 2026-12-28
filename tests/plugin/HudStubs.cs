@@ -93,7 +93,7 @@ namespace UnityEngine {
  public class TextGenerator {public float GetPreferredWidth(string value,TextGenerationSettings s)=>value.Sum(c=>c==' '?0.31f:c<128?.57f:1f)*s.fontSize;}
 }
 namespace UnityEngine.EventSystems {
- public class PointerEventData { public enum InputButton{Left,Right};public InputButton button;public bool dragging;public Vector2 delta,position;public object pressEventCamera; }
+ public class PointerEventData { public enum InputButton{Left,Right};public InputButton button;public bool dragging;public int clickCount;public Vector2 delta,position;public object pressEventCamera; }
  public interface IPointerClickHandler{} public interface IPointerEnterHandler{}public interface IPointerExitHandler{}public interface IPointerDownHandler{} public interface IPointerUpHandler{}public interface IDragHandler{}
 }
 namespace UnityEngine.UI {

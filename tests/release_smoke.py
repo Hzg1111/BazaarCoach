@@ -90,7 +90,10 @@ def simulate(game, tmp, mode):
                 start = time.monotonic()
                 while True:
                     msg = result.get(timeout=100)
-                    if msg["status"] != "running":
+                    # A just-finished background chunk can still be in the
+                    # pipe when the next foreground request is submitted.
+                    if (msg["status"] != "running" and
+                            (msg["status"] != "ready" or (msg["limit"],msg["samples"])==(limit,samples))):
                         break
                 need(msg["status"] == "ready" and msg["samples"] == samples and len(msg["rows"]) == 3, msg)
                 need(msg["limit"] == limit and 0 < msg["rosters"] <= msg["tested"] <= limit, msg)
@@ -137,7 +140,7 @@ def simulate(game, tmp, mode):
             proc.stdin.flush()
             while True:
                 msg = result.get(timeout=100)
-                if msg["status"] != "running":
+                if msg["status"] != "running" and (msg["status"]!="ready" or msg["reportId"]>tag):
                     break
             need(msg["status"] == "ready" and msg["reportId"] > tag, "Blocked review")
             selected = next(r for r in msg["rows"] if r["index"] == msg["focus"])
@@ -161,8 +164,8 @@ def simulate(game, tmp, mode):
             thread.join(timeout=3)
 
 
-def run(client, package, tmp):
-    game, release = tmp / "测试 The Bazaar", tmp / "解压 Release"
+def run(client, package, tmp, previous=None):
+    game, release = tmp / ("g" if previous else "测试 The Bazaar"), tmp / "解压 Release"
     game.mkdir()
     (game / "TheBazaar.exe").touch()
     bep = game / "BepInEx"
@@ -180,11 +183,11 @@ def run(client, package, tmp):
                  and ":" not in p and "\\" not in p for p in z.namelist()), "Unexpected ZIP paths")
         z.extractall(release)
 
-    def setup(action, ok=True):
+    def setup(action, ok=True, folder=release):
         exe = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
         rc = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
-                             release/"setup.ps1", "-Game", game, "-Action", action, "-NonInteractive"],
-                            timeout=240, cwd=release).returncode
+                             folder/"setup.ps1", "-Game", game, "-Action", action, "-NonInteractive"],
+                            timeout=240, cwd=folder).returncode
         need((rc == 0) == ok, f"Unexpected {action} result {rc}")
 
     target = plugins / "BazaarCoach.dll"
@@ -193,6 +196,16 @@ def run(client, package, tmp):
     bpp = plugins / "BazaarPlusPlus.dll"
     shutil.copyfile(next((src/"plugins").rglob(bpp.name)), bpp)
     original = digest(bpp)
+    if previous:
+        old = tmp / "old"
+        with zipfile.ZipFile(previous) as z:
+            need(all(not p.startswith(("/", "\\")) and not set(p.split("/")) & {"..", "."}
+                     and ":" not in p and "\\" not in p for p in z.namelist()), "Unexpected prior ZIP paths")
+            z.extractall(old)
+        setup("Install", folder=old)
+        setup("Check", folder=old)
+        old_hash = digest(target)
+        old_version = (bep/"BazaarCoach/VERSION").read_bytes()
     # zipfile.extractall writes the current time. Reproduce a Windows
     # extractor that preserves the same timestamp across releases instead.
     packaged = release / "payload/BepInEx/plugins/BazaarCoach.dll"
@@ -206,6 +219,14 @@ def run(client, package, tmp):
     need(packaged.stat().st_mtime_ns == archive_time and digest(target) == digest(packaged),
          "Installer changed the source DLL or installed different bytes")
     setup("Check")
+    if previous:
+        backups=list((bep/"BazaarCoach-backups").glob("*/BazaarCoach.dll"))
+        need(len(backups)==1 and digest(backups[0])==old_hash and
+             (backups[0].parent/"BazaarCoach/VERSION").read_bytes()==old_version,
+             "Previous version not backed up")
+        need((bep/"BazaarCoach/VERSION").read_bytes()==(release/"VERSION").read_bytes()
+             and digest(target)!=old_hash and digest(bpp)==original, "Incorrect in-place upgrade")
+        print("PASS: previous build upgraded, backup matched, BPP preserved")
     repo = (bep/"BazaarCoach/engine/cnb_repo.txt").read_text("utf-8-sig").strip()
     need(repo == (Path(__file__).resolve().parents[1]/"src/engine/cnb_repo.txt").read_text("utf-8-sig").strip(),
          "Packaged update mirror does not match the build")
@@ -220,6 +241,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--game", type=Path, required=True)
     parser.add_argument("--zip", type=Path, required=True)
+    parser.add_argument("--upgrade-from", type=Path)
+    parser.add_argument("--scratch", type=Path)
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="bc-") as temp:
-        run(args.game.resolve(), args.zip.resolve(), Path(temp))
+    with tempfile.TemporaryDirectory(prefix="bc-",dir=args.scratch) as temp:
+        run(args.game.resolve(), args.zip.resolve(), Path(temp).resolve(),args.upgrade_from)

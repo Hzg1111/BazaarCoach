@@ -24,6 +24,25 @@ internal sealed class PveView
         internal bool Searched;
         internal int BestWins, AuditWins, AuditDraws, AuditTotal;
         internal int OriginalTrials, OriginalWins;
+        internal string Pace="", OriginalPace="";
+        internal int LineCount { get { return (Pace.Length>0?1:0)+(OriginalPace.Length>0?1:0); } }
+        internal static string BattleLine(JToken values, int wins, int samples, int totalXp)
+        {
+            if(!(values is JObject) || samples<=0 || wins<0 || wins>samples) return "";
+            long ms=(long?)values["wonMs"]??-1;
+            int peak=(int?)values["peak"]??-1, xp=(int?)values["maxXp"]??-1;
+            if(ms<0 || peak<0) return "";
+            string line=wins>0?"胜场均 "+(ms/(1000d*wins)).ToString("0.##",CultureInfo.InvariantCulture)+" 秒击杀":"";
+            if(wins==samples) return line+(totalXp>0?"  ·  "+totalXp+" 格经验":"");
+            if(wins>0) line+="  ·  未胜";
+            else line="未击杀  ·  ";
+            line+="最多打掉 "+peak+" 血";
+            if(xp>=0 && totalXp>0) line+="  ·  经验 "+xp+"/"+totalXp+" 格";
+            return line;
+        }
+        internal int VerifyDone, VerifyTotal;
+        internal bool AuditFailed;
+        internal bool Checking { get { return VerifyTotal>0; } }
         internal bool Audited { get { return AuditTotal>0; } }
         internal double ShownRate(bool plan)
         {
@@ -35,6 +54,10 @@ internal sealed class PveView
         internal bool Better { get { return Win >= 0 && (Best > Win || (Best==Win && OriginalTrials>0)) && Board.Length > 0; } }
         internal string Rate(bool recommended)
         {
+            if(Checking || AuditFailed)
+                return (recommended && Better?BestWins:Wins)+"/"+Samples;
+            if(Audited && recommended==Better && AuditWins==AuditTotal)
+                return AuditWins+"/"+AuditTotal;
             double value = ShownRate(recommended);
             if(value>99.9 && value<100) return ">99.9%";
             return value < 0 ? "—" : value.ToString("0.#", CultureInfo.InvariantCulture) + "%";
@@ -62,6 +85,8 @@ internal sealed class PveView
     internal static readonly int[] Limits={24,64,128,256,512};
     internal static readonly string[] TierNames={"快速","标准","深入","精算","极限"};
     internal int Limit=24, ReportLimit, Rosters;
+    internal int MicroTested, MicroTotal;
+    internal JObject Shop;
     internal bool ChangedTier { get { return ReportLimit>0 && ReportLimit!=Limit; } }
     internal bool HasCurve { get { return IsFormation && Rows[0]!=null && Rows[0].Curve!=null; } }
     internal bool Projection { get { return HasCurve && BasisHp!=DisplayHp; } }
@@ -94,9 +119,19 @@ internal sealed class PveView
         return true;
     }
     internal bool IsFormation { get; private set; }
+    internal PveView ShopPair(Row free, Row plan)
+    {
+        var pair=new PveView {IsFormation=true, Status="ready", TargetHp=TargetHp, BasisHp=TargetHp,
+            Samples=Samples, Count=2, Selected=1};
+        pair.Rows[0]=free;
+        pair.Rows[1]=plan;
+        return pair;
+    }
     internal readonly Row[] Rows = new Row[3];
     internal Row Current { get { return Rows[Selected]; } }
     internal bool Busy { get { return Status == "running" || Status == "opening"; } }
+    internal bool Checking { get { return !Busy && !Stale && !ChangedTier && Current!=null && Current.Checking; } }
+    internal bool PendingChecks { get { return Array.Exists(Rows,r=>r!=null && r.Checking); } }
     internal bool IsPage { get { return Key.Length != 0 && Count > 0; } }
     internal bool CanReview { get { return Status=="ready" && ReportId>0 && !Stale && !ChangedTier &&
         !Adjusting && Current!=null && (Current.Review=="verify" || Current.Review=="seek"); } }
@@ -134,6 +169,9 @@ internal sealed class PveView
         Tested = (int?)packet["tested"] ?? 0;
         ReportLimit = (int?)packet["limit"] ?? 0;
         Rosters = (int?)packet["rosters"] ?? 0;
+        MicroTested = (int?)packet["microTested"] ?? 0;
+        MicroTotal = (int?)packet["microTotal"] ?? 0;
+        Shop = IsFormation && !Stale ? packet["shop"] as JObject : null;
         Count = 0;
         int recommended = -1;
         Array.Clear(Rows, 0, Rows.Length);
@@ -151,6 +189,9 @@ internal sealed class PveView
                     Samples = (int?)item["samples"] ?? Samples, Wins = (int?)item["wins"] ?? -1,
                     Review=Clean(item["review"]), Searched=(bool?)item["searched"]==true,
                     BestWins=(int?)item["bestWins"] ?? -1,
+                    VerifyDone=(int?)item["verifying"] ?? 0,
+                    VerifyTotal=(int?)item["verifyTotal"] ?? 0,
+                    AuditFailed=(bool?)item["auditFailed"]==true,
                     OriginalTrials=(int?)item["originalAudit"]?["samples"] ?? 0,
                     OriginalWins=(int?)item["originalAudit"]?["wins"] ?? 0,
                     AuditTotal=(int?)item["audit"]?["samples"] ?? 0,
@@ -164,6 +205,20 @@ internal sealed class PveView
                     Damage = (double?)item["damage"] ?? -1, Seconds = (double?)item["seconds"] ?? -1,
                     Kills = (int?)item["kills"] ?? -1, Metric = Clean(item["metric"]), Moves = Clean(item["moves"])
                 };
+                var row=Rows[n-1];
+                if(!IsFormation && row.Win>=0)
+                {
+                    int xp=(int?)item["combatXp"]??-1;
+                    int wins=row.Audited?row.AuditWins:row.Better?row.BestWins:row.Wins;
+                    row.Pace=Row.BattleLine(item["pve"],wins,row.Audited?row.AuditTotal:row.Samples,xp);
+                    if(row.Better)
+                    {
+                        row.OriginalPace=Row.BattleLine(item["originalPve"],row.OriginalTrials>0?row.OriginalWins:row.Wins,
+                                                       row.OriginalTrials>0?row.OriginalTrials:row.Samples,xp);
+                        if(row.OriginalPace.Length>0) row.OriginalPace="原位  "+row.OriginalPace;
+                        if(row.Pace.Length>0) row.Pace="图中  "+row.Pace;
+                    }
+                }
                 if (Rows[n-1].Recommended) recommended = n-1;
                 ++Count;
             }
@@ -189,7 +244,7 @@ internal sealed class PveView
         return Key;
     }
 
-    private static long[] ReadCurve(JArray points)
+    internal static long[] ReadCurve(JArray points)
     {
         if(points==null || points.Count!=121) return null;
         var result=new long[points.Count];
@@ -225,6 +280,8 @@ internal sealed class PveView
             if (Projection) return BasisHp+" 血轨迹\n"+Samples+" 场估算";
             if (Status == "error") return "暂不可用";
             if (Status != "ready") return "手动模拟";
+            if (Checking) return Current.VerifyDone<0?"等待验证":"后台验证\n"+Current.VerifyDone+"/"+Current.VerifyTotal+" 场";
+            if (Current!=null && Current.AuditFailed) return "验证中断\n可手动重试";
             if (Current!=null && Current.Audited) return "本阵已验证\n"+Current.AuditTotal+" 场";
             if (Rosters>0) return Rosters+"阵容 · "+Tested+"站位\n每套已测 "+(Current!=null && Current.Samples>0?Current.Samples:Samples)+" 场";
             return (Tested > 0 ? "初筛 " + Tested + " 套\n" : "") +

@@ -11,6 +11,7 @@ import lineup_compare
 import opponents
 import placements
 import reference_probe
+import tempo_search
 
 DEFAULTS = dict(limit=24, samples=16, seed=41813)
 
@@ -62,7 +63,7 @@ def _families(state, boards, outputs=None):
     return families
 
 
-def _finalists(rows, layouts, families=None):
+def _finalists(rows, layouts, families=None, *, protect_adjacent=False):
     """Keep the original and a real move, then test distinct changes of equipment."""
     baseline = set(dict(layouts[0]))
     candidates = sorted(rows, key=_rank, reverse=True)
@@ -72,9 +73,15 @@ def _finalists(rows, layouts, families=None):
         if i and not row["errors"] and not row["unsupported"] and "X" not in row["outcomes"]:
             (moves if set(dict(layouts[i])) == baseline else swaps).append(i)
     budget = 4 + lineup_compare.extra_slots(len(layouts))
+    # Do not let one lucky 2-run move consume the entire movement shortlist.
+    # Extra checks do not take any of the diverse equipment slots away.
     keep = [0, *moves[:1]]
     keep.extend(lineup_compare.diverse(swaps, families, budget - len(keep)))
     keep.extend(moves[1:1 + budget - len(keep)])
+    if len(layouts) >= 64:
+        keep.extend(i for i in moves[1:2 + lineup_compare.extra_slots(len(layouts))] if i not in keep)
+    if protect_adjacent or len(layouts) >= 512:
+        keep.extend(i for i in lineup_compare.adjacent_trials(layouts) if i in moves and i not in keep)
     return keep
 
 
@@ -91,7 +98,7 @@ def _summary(row, baseline, label):
                 win_pct=round(100*w/n, 2), interval95=interval(w,n), better=gain, worse=loss,
                 seconds=round(row["ms"]/1000, 2), remaining_hp=row["hp"],
                 enemy_hp=row["enemy_hp"], shield=row["shield"], mean_crits=row["crits"],
-                sandstorms=row["storm"], unsupported=row["unsupported"])
+                sandstorms=row["storm"], unsupported=row["unsupported"], pve=row.get("pve"))
 
 
 def _report(enemy, rows, labels, *, seeking=False, missed=()):
@@ -176,6 +183,26 @@ def _display_layouts(boards, items, comparison, reports):
         layouts[i] = [{**item, "from": original.get(k, -1), "to": target.get(k, -1)}
                       for k, item in items.items() if k in original or k in target]
     return layouts
+
+
+def _opening_changes(layouts, execute):
+    """Socket IDs address one board, report IDs identify copies across boards."""
+    if len(layouts) < 2 or not getattr(execute, "inspect", False):
+        return
+    stats = {r["layout"]: {v["slot"]: v for v in r["stats"]}
+             for r in execute(dict(inspect=list(layouts))) if not r["unsupported"]}
+    for i, layout in layouts.items():
+        if i == 0:
+            continue
+        for item in layout:
+            before = stats.get(0, {}).get(item["from"])
+            after = stats.get(i, {}).get(item["to"])
+            if not before or not after:
+                continue
+            if before["cd"] != after["cd"]:
+                item.update(cdBefore=before["cd"], cdAfter=after["cd"])
+            if before["damage"] != after["damage"]:
+                item.update(hitBefore=before["damage"], hitAfter=after["damage"])
 
 
 def _review_boards(state, search):
@@ -327,14 +354,25 @@ def simulate(state, *, limit=24, samples=16, seed=41813, timeout=80,
                                              bound=None if full_probe or peers else (choose, bound),
                                              timeline=timeline, profile_hp=estimate["hp"] if auto else None,
                                              peers=peers, seeking=bool(retry),
-                                             families=families)
+                                             families=families, protect_adjacent=limit>=512)
+            controls = tempo_search.control_sources(state)
+            for group in compare.get("groups", ()):
+                for key in ("best", "fast"):
+                    pick = group.get(key)
+                    if pick:
+                        lost = tempo_search.lost_control(controls, boards[0], boards[pick["id"]])
+                        if lost:
+                            pick["lostControl"] = lost
+            displayed = _display_layouts(boards, items_by_id, compare, [])
+            if retain_packet and timeline:
+                _opening_changes(displayed, execute)
         else:
             grouped = defaultdict(list)
             for r in references(range(len(boards))):
                 grouped[r["enemy"]].append(r)
             finals = []
             for i in targets:
-                selected = _finalists(grouped[i], boards, families)
+                selected = _finalists(grouped[i], boards, families, protect_adjacent=limit>=512)
                 if retry:
                     # An undefeated option need not be among the fastest. Give
                     # every such probe a chance before the independent holdout.
@@ -347,7 +385,7 @@ def simulate(state, *, limit=24, samples=16, seed=41813, timeout=80,
                                          and r["outcomes"] == "W"*16), key=_rank, reverse=True)
                         selected.extend(lineup_compare.diverse([r["layout"] for r in ranked], families, 8))
                 finals.extend((li, i) for li in lineup_compare.include_copies(selected, peers))
-            validation = run(dict(pairs=finals, samples=samples, seed=seed+1013904223))
+            validation = run(dict(pairs=finals, samples=samples, seed=seed+1013904223,pveStats=True))
     reports = []
     if not formation_review:
         for i in targets:
@@ -356,13 +394,15 @@ def simulate(state, *, limit=24, samples=16, seed=41813, timeout=80,
             missed = {li for li, board in enumerate(boards)
                       if retry and tuple(sorted(map(tuple, board))) in retry.get("missed", ())}
             report = _report(enemy, items, labels, seeking=bool(retry), missed=missed)
+            report["combatXp"] = enemy.get("combatXp")
             reports.append(report)
             if any("error" in row or row["unsupported"] for row in report["results"]):
                 warnings.append("部分复测结果受未覆盖机制影响")
     result = dict(mode=pool["mode"], tested=len(boards), limit=limit, rosters=len({r for r, _ in families}),
                 total=search["total"], exhaustive=search["exhaustive"],
+                microTested=search.get("microTested", 0), microTotal=search.get("microTotal", 0),
                 boardStart=search["low"], boardEnd=search["high"],
-                layouts=_display_layouts(boards, items_by_id, compare, reports),
+                layouts=displayed if formation_review else _display_layouts(boards, items_by_id, compare, reports),
                 probe=probe, samples=samples, seed=seed, damage=estimate, comparison=compare,
                 reports=reports, warnings=list(dict.fromkeys(warnings)),
                 elapsed=round(time.monotonic()-start, 3))

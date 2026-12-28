@@ -13,11 +13,14 @@ internal sealed class CoachFace : MaskableGraphic, IPointerClickHandler,
     internal Action Click;
     internal Action<bool> Inspect;
     internal Action<Vector2> Drag;
+    internal Action Release, DoubleClick;
     private bool over, down;
 
     public void OnPointerClick(PointerEventData e)
     {
-        if (e.button == PointerEventData.InputButton.Left && !e.dragging && Click != null) Click();
+        if(e.button!=PointerEventData.InputButton.Left || e.dragging) return;
+        if(e.clickCount==2 && DoubleClick!=null) DoubleClick();
+        else Click?.Invoke();
     }
     public void OnDrag(PointerEventData e)
     {
@@ -26,7 +29,7 @@ internal sealed class CoachFace : MaskableGraphic, IPointerClickHandler,
     public void OnPointerEnter(PointerEventData e) { over = true; if (Click != null) SetVerticesDirty(); Inspect?.Invoke(true); }
     public void OnPointerExit(PointerEventData e) { over = down = false; if (Click != null) SetVerticesDirty(); Inspect?.Invoke(false); }
     public void OnPointerDown(PointerEventData e) { down = true; if (Click != null) SetVerticesDirty(); }
-    public void OnPointerUp(PointerEventData e) { down = false; if (Click != null) SetVerticesDirty(); }
+    public void OnPointerUp(PointerEventData e) { down = false; if (Click != null) SetVerticesDirty(); if(e.dragging) Release?.Invoke(); }
     protected override void OnDisable() { over = down = false; base.OnDisable(); }
 
     private static void Box(VertexHelper v, Rect r, Color32 fill, float radius)
@@ -161,6 +164,7 @@ internal sealed partial class PveHud
     private DamageChart graph;
     private Text graphButton, graphTime, graphHigh, graphTarget;
     private readonly Text[] graphValues=new Text[3];
+    private readonly Text[] paceLines=new Text[3], originalLines=new Text[3];
     private readonly Text[] graphTicks=new Text[DamageChart.MaxTicks];
     private static readonly string[] shortNames={"原位","换位","换阵"};
     private static readonly string[] planNames={"原位","仅换位","仓库换阵"};
@@ -276,7 +280,7 @@ internal sealed partial class PveHud
     // hierarchy inactive until a real opening, including the early-hotkey case.
     private int stage;
     private PveView pendingOpen;
-    internal bool Prepared { get { return stage>=27; } }
+    internal bool Prepared { get { return stage>=37; } }
     internal int Stage { get { return stage; } }
 
     internal void PrepareStep()
@@ -311,6 +315,9 @@ internal sealed partial class PveHud
             case 20: BuildComparison(); break;
             case 21: case 22: case 23: case 24: case 25: case 26:
                 BuildCells(stage-21); break;
+            case 27: case 28: case 29: case 30: case 31: case 32: case 33: case 34: case 35:
+                BuildShop(stage-27); break;
+            case 36: BuildEdges(); break;
             default: return;
         }
         ++stage;
@@ -337,6 +344,8 @@ internal sealed partial class PveHud
         fade=window.gameObject.AddComponent<CanvasGroup>();
         var bar=Face(window,"拖动",2,2,W-4,38,Raised,default(Color32),10);
         bar.raycastTarget=true; bar.Drag=Move;
+        bar.Release=SnapWindow;
+        bar.DoubleClick=ResetFrame;
         Icon(bar.transform,7,7,24);
         title=Label(bar.transform,"对局分析",34,0,72,38,17,Body,TextAnchor.MiddleLeft,true);
         day=Label(bar.transform,"",106,0,50,38,13,Gold,TextAnchor.MiddleCenter);
@@ -344,16 +353,17 @@ internal sealed partial class PveHud
     }
     private void BuildControls()
     {
-        var down=HeaderControl(header,"缩小",208,28,delegate{SetPercent(percent-ReportSize.Step);});
-        var reset=HeaderControl(header,"恢复默认",239,50,delegate{SetPercent(ReportSize.Default);});
-        var up=HeaderControl(header,"放大",292,28,delegate{SetPercent(percent+ReportSize.Step);});
-        var close=HeaderControl(header,"收起",328,28,toggle);
+        toolsBar=Node(header,"窗口控制",0,0,W,38);
+        var down=HeaderControl(toolsBar,"缩小",208,28,delegate{SetPercent(percent-ReportSize.Step);});
+        var reset=HeaderControl(toolsBar,"恢复默认",239,50,delegate{SetPercent(ReportSize.Default);});
+        var up=HeaderControl(toolsBar,"放大",292,28,delegate{SetPercent(percent+ReportSize.Step);});
+        var close=HeaderControl(toolsBar,"收起",328,28,toggle);
         minus=Label(down.transform,"−",0,-1,28,28,20,Soft,TextAnchor.MiddleCenter);
         scaleText=Label(reset.transform,"",0,0,50,28,14,Light,TextAnchor.MiddleCenter,true);
         plus=Label(up.transform,"+",0,-1,28,28,20,Soft,TextAnchor.MiddleCenter);
         Label(close.transform,"×",0,-1,28,28,20,Body,TextAnchor.MiddleCenter);
         UpdateSizeLabel();
-        Face(window,"Gold rule",10,40,W-20,1,Border,default(Color32),0);
+        headerLine=Face(window,"Gold rule",10,40,W-20,1,Border,default(Color32),0).rectTransform;
     }
     private void BuildMessage()
     {
@@ -443,6 +453,8 @@ internal sealed partial class PveHud
             return;
         }
         content.SetActive(false);
+        shopTab.gameObject.SetActive(false);
+        chartToggle.gameObject.SetActive(false);
         empty.SetActive(false);
         tierButton.gameObject.SetActive(false);
         tierOverlay.gameObject.SetActive(false);
@@ -459,7 +471,8 @@ internal sealed partial class PveHud
     private void BuildHeading()
     {
         content=Node(window,"战报",0,0,W,H).gameObject;
-        var p=content.transform;
+        regular=Node(content.transform,"持有阵容",0,0,W,H);
+        var p=regular;
         nameHeading=Label(p,"野怪",16,41,140,25,13,Soft);
         targetMinus=Face(p,"降低靶血",10,41,26,23,Button,Line,6,delegate {adjustTarget?.Invoke(-1);});
         targetReset=Face(p,"恢复同日估血",39,41,85,23,Button,Line,6,delegate {adjustTarget?.Invoke(0);});
@@ -473,7 +486,7 @@ internal sealed partial class PveHud
     }
     private void BuildRow(int i)
     {
-        var p=content.transform;
+        var p=regular;
         int index=i;
         var f=faces[i]=Face(p,"对手 "+(i+1),10,66+38*i,348,34,Button,Line,8,delegate {select(index);});
         f.Hover=C(0x382A19);
@@ -485,10 +498,13 @@ internal sealed partial class PveHud
         current[i]=Label(t,"",205,0,65,32,17,Body,TextAnchor.MiddleRight,true);
         recommended[i]=Label(t,"",273,0,67,34,16,Green,TextAnchor.MiddleRight,true);
         bars[i]=Face(t,"胜率",217,29,53,2,Gold,default(Color32),1);
+        originalLines[i]=Label(t,"",8,31,333,19,13,Soft);
+        paceLines[i]=Label(t,"",8,31,333,19,13,Soft);
+        originalLines[i].resizeTextMinSize=paceLines[i].resizeTextMinSize=11;
     }
     private void BuildFooter()
     {
-        var p=content.transform;
+        var p=regular;
         advice=Label(p,"",15,182,276,26,14,Body);
         details=Face(p,"切换详情",296,182,62,26,Button,Line,6,delegate{
             if(lastView==null) return;
@@ -610,6 +626,7 @@ internal sealed partial class PveHud
     }
     private void Move(Vector2 delta)
     {
+        pinnedRight=false;
         moved=true;
         position+=delta/canvas.scaleFactor;
         Place();
@@ -617,12 +634,14 @@ internal sealed partial class PveHud
     private void Place()
     {
         float vw=width/canvas.scaleFactor,vh=height/canvas.scaleFactor;
-        float scale=ReportSize.Scale(percent,vw,vh,W,window.sizeDelta.y);
+        float scale=ReportSize.Scale(percent,vw,vh,window.sizeDelta.x,window.sizeDelta.y);
         window.localScale=Vector3.one*scale;
         if(!moved) position=new Vector2(18,-36);
-        position.x=ReportSize.X(position.x,vw,W*scale);
+        if(pinnedRight) position.x=vw;
+        position.x=ReportSize.X(position.x,vw,window.sizeDelta.x*scale);
         position.y=-ReportSize.Y(-position.y,vh,window.sizeDelta.y*scale);
         window.anchoredPosition=position;
+        PlaceEdges();
     }
     private void Dock(float now)
     {
@@ -696,6 +715,13 @@ internal sealed partial class PveHud
     {
         var f=faces[i];
         f.rectTransform.anchoredPosition=new Vector2(10,-y);
+        f.rectTransform.sizeDelta=new Vector2(348,34+19*r.LineCount);
+        originalLines[i].text=r.OriginalPace;
+        originalLines[i].gameObject.SetActive(r.OriginalPace.Length>0);
+        paceLines[i].gameObject.SetActive(r.Pace.Length>0);
+        paceLines[i].rectTransform.anchoredPosition=new Vector2(8,r.OriginalPace.Length>0?-50:-31);
+        paceLines[i].text=r.Pace;
+        paceLines[i].color=lastView.Stale?Quiet:r.Better?Green:active?Body:Soft;
         f.Edge=active?Gold:Line;
         f.color=active?Selected:Button;
         f.SetVerticesDirty();
@@ -731,6 +757,12 @@ internal sealed partial class PveHud
             recommended[i].color=r.Better?Tone(r.ShownRate(true)):Quiet;
             share=Mathf.Clamp01((float)r.ShownRate(false)/100f);
             bars[i].color=Tone(r.ShownRate(false));
+            if(r.Checking || r.AuditFailed)
+            {
+                current[i].color=bars[i].color=Soft;
+                recommended[i].color=Blue;
+                if(!r.Better) recommended[i].text=r.AuditFailed?"待重试":r.VerifyDone<0?"待验证":"验证中";
+            }
             if(lastView.Stale) current[i].color=recommended[i].color=bars[i].color=Quiet;
         }
         bars[i].rectTransform.sizeDelta=new Vector2(53*share,2);
@@ -798,7 +830,14 @@ internal sealed partial class PveHud
             if(v.ShowMessage && v.Message!=r.Estimate) text=Append(text,v.Message);
             if(expanded) text=Append(text,"原位胜率基于本次模拟，不保证实际结果。");
         }
-        if(r.Audited && !v.Adjusting)
+        if(expanded && v.MicroTotal>0)
+            text=Append("单步互换和插位已初筛 "+v.MicroTested+"/"+v.MicroTotal+" 种，战斗效果相同的站位只算一次。",text);
+        if(v.Checking || r.AuditFailed)
+        {
+            advice.color=Soft;
+            advice.text=(r.Better?"图中方案":"原位")+"初测 "+r.BestWins+"/"+r.Samples+" 胜";
+        }
+        else if(r.Audited && !v.Adjusting)
         {
             int missed=r.AuditTotal-r.AuditWins;
             advice.color=missed==0?Green:Orange;
@@ -834,6 +873,7 @@ internal sealed partial class PveHud
         bool page=v.IsPage, formation=page && v.IsFormation;
         bool ready=v.Status=="ready" || (v.Status=="running" && v.Samples>0);
         content.SetActive(page); empty.SetActive(!page);
+        if(ShowShop(v,page && ready && formation)) return;
         title.text=formation?"站位优化":page?"野怪对战":"对局分析";
         day.text=v.Day>0?"第"+v.Day+"天":"";
         int footer=135;
@@ -872,7 +912,7 @@ internal sealed partial class PveHud
                 if(r==null) continue;
                 PaintRow(i,y,r,formation,ready && !v.Adjusting,v.Selected==i,v.Busy);
                 if(adjustable && r.Curve!=null) indices[i].color=DamageChart.Ink[i];
-                y+=38;
+                y+=38+19*r.LineCount;
             }
             y+=2;
             details.gameObject.SetActive(ready);
@@ -895,13 +935,14 @@ internal sealed partial class PveHud
         }
         window.sizeDelta=new Vector2(W,footer+42);
         PaintTier(v,footer);
+        shopTab.rectTransform.anchoredPosition=new Vector2(121,-footer-3);
         hint.text=v.SampleLabel;
         hint.color=v.Stale?Orange:v.Busy?Blue:v.ChangedTier?Gold:Soft;
         hint.rectTransform.anchoredPosition=new Vector2(115,-footer+1);
         action.rectTransform.anchoredPosition=new Vector2(230,-footer);
-        action.raycastTarget=!v.Adjusting && !v.Busy;
-        action.color=v.Busy || v.Adjusting?Button:C(0x8C6124);
-        actionLabel.text=v.Busy ? (v.Reviewing=="verify"?"验证中…":v.Reviewing=="seek"?"找阵中…":
+        action.raycastTarget=!v.Adjusting && !v.Busy && !v.Checking;
+        action.color=v.Busy || v.Adjusting || v.Checking?Button:C(0x8C6124);
+        actionLabel.text=v.Checking?(v.Current.VerifyDone<0?"等待验证":"验证中…"):v.Busy ? (v.Reviewing=="verify"?"验证中…":v.Reviewing=="seek"?"找阵中…":
             v.Samples>0 && !v.ChangedTier?"复测中…":page?"模拟中…":"读取中…") :
             v.Status=="error" ? "重试" : !page ? "知道了" :
             v.Status!="ready" ? (formation?"比较站位":"模拟胜率") : v.Stale ? "重新模拟" :

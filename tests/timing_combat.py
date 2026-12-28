@@ -28,6 +28,27 @@ while ($line = [Console]::ReadLine()) {
     }
     if ([int]$req['burn'] -gt 0) { $player.Burn = [int]$req['burn'] }
     $run = $type.GetMethod('Context',$flags).Invoke($session,[object[]]@($player,$enemy))
+    if ($req['inspectEnemy']) {
+        # Isolate tier, enchantment and opening aura math from attacks at frame zero.
+        $probe=[BazaarSandbox.Engine.CombatEngine]::new($run,$rules,42)
+        $probe.GetType().GetMethod('AttachPlayerEffects',$flags).Invoke($probe,$null)
+        $fold=$probe.GetType().GetMethod('FoldAurasForInspection',$flags)
+        $fold.Invoke($probe,$null)
+        foreach($card in @($player.BoardCards)+@($enemy.BoardCards)) {
+            if($card.HasAmmoAttribute){ $card.Ammo=$card.GetAttributeValue('AmmoMax') }
+        }
+        $fold.Invoke($probe,$null)
+        $out=@{unsupported=@(); hp=$enemy.EffectiveHealthMax; inventory=@{}}
+        foreach($card in $enemy.BoardCards) {
+            $stats=@{name=$card.Name;Ammo=$card.Ammo}
+            foreach($attr in $req['inspectEnemy']) {
+                $stats[[string]$attr]=$card.GetAttributeValue([string]$attr)
+            }
+            $out.inventory[[string][int]$card.LeftSocketId]=$stats
+        }
+        [Console]::WriteLine([Newtonsoft.Json.JsonConvert]::SerializeObject($out))
+        continue
+    }
     $result = [BazaarSandbox.Engine.CombatEngine]::new($run,$rules,42).Run()
     $out = @{ events=$result.Events; edges=$result.Interactions; unsupported=$result.Coverage.Unsupported_
               hp=$enemy.Health; ms=$result.ElapsedMs; winner=$result.Winner }

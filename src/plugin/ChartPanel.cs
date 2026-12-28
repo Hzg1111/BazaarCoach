@@ -51,38 +51,41 @@ internal sealed partial class PveHud
     }
     private void ShowDamage(int point)
     {
+        var data=chartView??lastView;
+        bool shop=data!=null && data!=lastView;
+        string baseline=shop?"不买":"原位";
         graphTime.text=(point*.25f).ToString("0.##")+" 秒";
         bool two=graph.PairOnly && graph.Compared!=0;
         for(int i=0;i<3;i++)
         {
-            var curve=lastView?.Rows[i]?.Curve;
+            var curve=data?.Rows[i]?.Curve;
             var label=graphValues[i];
-            label.gameObject.SetActive(!two || graph.Draws(i));
-            if(two && !graph.Draws(i)) continue;
-            int width=two?140:94;
+            label.gameObject.SetActive(!(shop && i==2) && (!two || graph.Draws(i)));
+            if((shop && i==2) || (two && !graph.Draws(i))) continue;
+            int width=two||shop?140:94;
             label.rectTransform.anchoredPosition=new Vector2(62+width*(two && i!=0?1:i),-29);
             label.rectTransform.sizeDelta=new Vector2(width-1,23);
-            label.text=shortNames[i]+" "+(curve==null?"—":curve[point].ToString());
+            label.text=(shop?(i==0?baseline:"所选"):shortNames[i])+" "+(curve==null?"—":curve[point].ToString());
         }
         int idx=graph.Compared;
         graphDelta.color=Soft;
         graphDelta.text="按住曲线拖动";
         if(idx==0 || !graph.Draws(0)) return;
-        var a=lastView.Rows[0]; var b=lastView.Rows[idx];
-        string which=shortNames[idx];
+        var a=data.Rows[0]; var b=data.Rows[idx];
+        string which=shop?"所选":shortNames[idx];
         if(graph.Inspecting || lastView.Adjusting || lastView.TargetPending ||
            (lastView.Projection && !lastView.HealthReplayed))
         {
             long gap=b.Curve[point]-a.Curve[point];
-            graphDelta.text=gap==0?which+"与原位伤害相同":
-                which+"比原位"+(gap>0?"多 ":"少 ")+Math.Abs(gap).ToString("N0");
+            graphDelta.text=gap==0?which+"与"+baseline+"伤害相同":
+                which+"比"+baseline+(gap>0?"多 ":"少 ")+Math.Abs(gap).ToString("N0");
             graphDelta.color=gap>0?Green:gap<0?Orange:Soft;
         }
         else if(a.Kills>0 && b.Kills>0 && a.Seconds>=0 && b.Seconds>=0)
         {
             // The crossing of a mean curve is not the mean time of successful trials.
             double diff=Math.Round(a.Seconds-b.Seconds,2);
-            graphDelta.text=diff==0?which+"与原位达标均时相同":
+            graphDelta.text=diff==0?which+"与"+baseline+"达标均时相同":
                 which+"达标平均"+(diff>0?"快 ":"慢 ")+Math.Abs(diff).ToString("0.##")+" 秒";
             graphDelta.color=diff>0?Green:diff<0?Orange:Soft;
         }
@@ -91,6 +94,7 @@ internal sealed partial class PveHud
     }
     private int PaintGraph(PveView v,int footer)
     {
+        chartView=v;
         graphFrame.rectTransform.anchoredPosition=new Vector2(10,-footer);
         bool both=v.Rows[1]?.Curve!=null && v.Rows[2]?.Curve!=null;
         graph.PairOnly=both && (pairPreference ?? (v.Rows[1].Recommended || v.Rows[2].Recommended));

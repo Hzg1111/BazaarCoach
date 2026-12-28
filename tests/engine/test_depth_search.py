@@ -85,7 +85,9 @@ class DepthSearch(unittest.TestCase):
             groups = [placements.formation_group(b, outputs) for b in boards]
             members = Counter(m for m, _ in groups)
             original = groups[0][0]
-            self.assertLessEqual(members[original], 24)
+            # The first four tiers keep the old diversity budget here. The
+            # deepest tier reserves extra places only for one-step coverage.
+            self.assertLessEqual(members[original], 32 if limit==512 else 24)
             quick = Counter(m for m, _ in groups[:24])
             self.assertTrue(all(n <= max(2, quick[m]) for m, n in members.items() if m != original))
             if limit >= 64:

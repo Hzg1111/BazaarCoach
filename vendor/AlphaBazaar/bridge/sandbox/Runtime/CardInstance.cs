@@ -341,7 +341,10 @@ public sealed class CardInstance : ICard, ISocketable, IEnchantable
         BaseHiddenTags.Clear();
         foreach (var tag in _definition.HiddenTags) BaseHiddenTags.Add(tag);
         ResetTagsToBase();
-        ResyncAmmo();
+        // Enchanting changes the definition, not the rounds left in the item.
+        // A live Sparkler enchanted by Bedazzler after its second activation
+        // stayed at 0/2. Reload and opening refill have their own actions.
+        ResyncAmmo(preserveRemaining: true);
     }
 
     /// <summary>Adds to whatever the card already has, rather than replacing it.</summary>
@@ -352,12 +355,14 @@ public sealed class CardInstance : ICard, ISocketable, IEnchantable
         ResyncAmmo();
     }
 
-    /// <summary>Ammo is snapshotted from AmmoMax, so it has to be re-read.</summary>
-    private void ResyncAmmo()
+    /// <summary>Board setup seeds Ammo from capacity. Keep the live count across enchant changes.</summary>
+    private void ResyncAmmo(bool preserveRemaining = false)
     {
+        bool hadAmmo = HasAmmoAttribute;
         HasAmmoAttribute = BaseAttributes.ContainsKey(ECardAttributeType.AmmoMax)
                            || Deltas.ContainsKey(ECardAttributeType.AmmoMax);
-        Ammo = GetAttributeValue(ECardAttributeType.AmmoMax) ?? 0;
+        if (preserveRemaining && hadAmmo && HasAmmoAttribute) return;
+        Ammo = HasAmmoAttribute ? GetAttributeValue(ECardAttributeType.AmmoMax) ?? 0 : 0;
     }
 
     /// <summary>

@@ -31,7 +31,7 @@ public static class HudPreparationTests
         int count=GameObject.Total;
         hud.PrepareStep();
         Check(GameObject.Total-count<=12, "Too many new objects in one frame");
-        Check(hud.Stage<32, "Preparation did not complete");
+        Check(hud.Stage<40, "Preparation did not complete");
     }
     private static PveHud Create()
     {
@@ -731,6 +731,13 @@ public static class HudPreparationTests
     }
     private static void CheckVerification()
     {
+        var partial=JObject.Parse(@"{'wonMs':16100,'peak':2532,'maxXp':3}");
+        string mixed=PveView.Row.BattleLine(partial,2,16,3);
+        Check(mixed.Contains("8.05 秒击杀") && mixed.Contains("2532 血") && mixed.Contains("3/3 格"),
+              "Win time must exclude losses and show failed-trial XP");
+        Check(!PveView.Row.BattleLine(partial,2,2,3).Contains("2532") &&
+              PveView.Row.BattleLine(partial,0,16,3).Contains("未击杀") &&
+              !PveView.Row.BattleLine(partial,0,16,3).Contains("秒"), "Misleading times or losing progress");
         var hud=Create();
         while(!hud.Prepared) Step(hud);
         var view=new PveView();
@@ -742,6 +749,15 @@ public static class HudPreparationTests
         var detail=Field<Text>(hud,"advice");
         Check(view.CanReview && label.text=="验证此阵" && detail.text.Contains("原位 3/16") &&
               detail.text.Contains("图中方案 16/16"), "Displayed win rate belongs to the wrong board");
+        var pending=(JObject)packet["rows"][1];
+        pending["verifying"]=64;
+        pending["verifyTotal"]=256;
+        view.Receive(packet); hud.Paint(view);
+        Check(!view.Busy && view.Checking && !Field<CoachFace>(hud,"action").raycastTarget &&
+              view.Current.Rate(true)=="16/16" && view.SampleLabel.Contains("64/256"),
+              "Initial 16/16 must be readable while a second sample is pending");
+        pending.Remove("verifying"); pending.Remove("verifyTotal");
+        view.Receive(packet);
         view.Selected=1; hud.Paint(view);
         Check(label.text=="找全胜阵容","A non-perfect monster needs a new search");
         packet["focus"]=3; packet["reportId"]=2;
@@ -808,6 +824,59 @@ public static class HudPreparationTests
               "Busy report switched tiers or rebuilt controls");
         hud.Dispose();
     }
+    private static void CheckShop()
+    {
+        int requests=0; string saved=null;
+        var hud=new PveHud(()=>{},()=>requests++,i=>requests++,"F9",100,i=>{});
+        hud.RestoreFrame("",s=>saved=s);
+        while(!hud.Prepared) Step(hud);
+        var view=new PveView();
+        var packet=JObject.Parse(@"{'status':'ready','mode':'formation','reportId':12,'key':'store',
+          'day':4,'targetHp':1000,'samples':16,'limit':512,'microTested':92,'microTotal':92,
+          'rows':[{'index':1,'name':'原位','samples':16,'damage':1234,'board':'0·鱼',
+          'layout':[{'id':1,'short':'鱼','name':'食人鱼','width':1,'from':0,'to':0}]}],
+          'shop':{'gold':4,'samples':16,'offers':[{'name':'鲸','cost':4}],'rows':[
+          {'name':'原位','cost':0,'mean':11.2,'seconds':8,'kills':16,'damage':1120,'stable':false,
+           'layout':[{'id':1,'short':'鱼','name':'鱼','width':1,'from':0,'to':0}]},
+          {'name':'鲸','cost':4,'mean':10.3,'seconds':7,'kills':16,'damage':1070,'stable':true,'offers':[0],
+           'layout':[{'id':1,'short':'鱼','name':'鱼','width':1,'from':0,'to':1,
+            'cdBefore':4600,'cdAfter':3849,'hitBefore':185,'hitAfter':135},
+           {'id':2,'short':'鲸','name':'鲸','width':1,'from':-1,'to':0,'purchased':true}]}]}}");
+        foreach(JObject row in packet["shop"]["rows"])
+        {
+            var c=new JArray();
+            for(int i=0;i<121;i++) c.Add(i*42);
+            row["curve"]=c;
+        }
+        int count=GameObject.Total;
+        view.Limit=512; view.Receive(packet); hud.Open(view);
+        var panel=Field<RectTransform>(hud,"window");
+        var title=Field<Text>(hud,"title");
+        Check(title.text=="商店配阵" && panel.sizeDelta.x==368 && Field<Text>(hud,"shopSummary").text.Contains("买鲸"),"Wrong purchase");
+        Check(Field<Text[]>(hud,"badges")[0].text=="店","Missing purchased badge");
+        Field<CoachFace[]>(hud,"tiles")[1].Inspect(true);
+        Check(Field<Text>(hud,"moveHint").text.Contains("4.6→3.85") &&
+              Field<Text>(hud,"moveHint").text.Contains("185→135"),"Cooldown or damage change missing");
+        Field<CoachFace>(hud,"keepMore").Click();
+        Check(Field<Text>(hud,"shopSummary").text.Contains("不买"),"Reserve did not remove over-budget plan");
+        Field<CoachFace>(hud,"keepLess").Click();
+        Field<CoachFace[]>(hud,"stocks")[0].Click();
+        var grip=Field<CoachFace[]>(hud,"grips")[1];
+        grip.Drag(new Vector2(368,0)); grip.Release();
+        Check(panel.sizeDelta.x==736 && !string.IsNullOrEmpty(saved),"Horizontal drag did not produce saved columns");
+        var below=Field<CoachFace[]>(hud,"grips")[3];
+        below.Drag(new Vector2(0,440)); below.Release();
+        Check(!Field<CoachFace>(hud,"graphFrame").gameObject.activeSelf,"Short report still draws graph");
+        grip.DoubleClick();
+        Check(panel.sizeDelta.x==368 && saved=="","Frame was not reset");
+        Field<CoachFace>(hud,"shopTab").Click();
+        Check(title.text=="站位优化" && Field<Text>(hud,"moveHint").text.Contains("92/92"),"Could not return to held report");
+        Field<CoachFace>(hud,"shopTab").Click();
+        packet["stale"]=true; view.Receive(packet); hud.Paint(view);
+        Check(!Field<RectTransform>(hud,"shopRoot").gameObject.activeInHierarchy,"Old shopping list left active");
+        Check(requests==0 && count==GameObject.Total,"Shop display change issued a simulation or rebuilt UI");
+        hud.Dispose();
+    }
     public static void Run()
     {
         var hud=Create();
@@ -854,6 +923,7 @@ public static class HudPreparationTests
         CheckThumbnailAspect();
         CheckTiers();
         CheckVerification();
+        CheckShop();
         Console.WriteLine("PASS: "+stages+" stages, early open and cancellation, update controls, no new controls on open");
     }
 }
