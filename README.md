@@ -6,10 +6,17 @@
 
 已安装 **2.1.4 或更高版本**，按 **F9 → 更新 → 检查更新** 即可升级。2.2.1 起会自动选择下载源。如果旧版连不上 GitHub，从国内下载最新版，按下方步骤安装一次。
 
-<p>
-  <img src="https://raw.githubusercontent.com/Hzg1111/BazaarCoach/main/docs/images/pve.png" width="48%" align="top" alt="野怪对战，比较三只野怪的模拟胜率">
-  <img src="https://raw.githubusercontent.com/Hzg1111/BazaarCoach/main/docs/images/formation.png" width="48%" align="top" alt="站位优化，比较原位、仅换位和仓库换阵">
+<p align="center">
+  <a href="docs/images/pve.png"><img src="docs/images/pve.png" width="54%" align="top" alt="野怪战报示例，飞车暴徒的模拟胜率从原位 37.5% 提升到换阵后的 97.7%，下方显示最终站位"></a>
+  <a href="docs/images/formation.png"><img src="docs/images/formation.png" width="41.4%" align="top" alt="站位优化示例，对比原位、仅换位和仓库换阵的击杀时间与累计伤害曲线"></a>
 </p>
+
+<details>
+<summary>查看商店配阵示例</summary>
+
+<a href="docs/images/shop.png"><img src="docs/images/shop.png" width="100%" alt="商店配阵示例，留 6 金，花 4 金买独角鲸，换上仓库里的锁匣，五档平均比不买快 0.51 秒"></a>
+
+</details>
 
 ## 首次安装
 
