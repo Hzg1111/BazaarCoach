@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="docs/images/compass.png" width="108" height="108" alt="BazaarCoach compass and three item cards">
+  <img src="docs/images/compass.png" width="200" height="200" alt="BazaarCoach compass and three item cards">
   <h1>BazaarCoach</h1>
   <p><strong>PvE combat simulator and item positioning for The Bazaar</strong></p>
   <p>
@@ -10,27 +10,15 @@
   <p><a href="README.md">简体中文</a> · <strong>English</strong>　 /　 <a href="#setup">Setup</a> · <a href="#reading-the-reports">Reports</a> · <a href="https://github.com/Hzg1111/BazaarCoach/issues/new?template=bug.yml">Report an issue</a></p>
 </div>
 
-BazaarCoach is an unofficial in-game plugin for **The Bazaar**. Press <kbd>F9</kbd> to compare your current board with other item placements, stash swaps and shop purchases. It simulates PvE encounters locally. You choose encounters, buy or sell items and move cards yourself.
-
-> **For reference and study only.** [The Bazaar’s official mod policy](https://playthebazaar.com/mod-policy) prohibits calculating or simulating combat results. This includes the pre-fight win estimates shown here. Using these features may result in a temporary suspension or permanent account ban.
-
-<p align="center">
-  <a href="docs/images/pve.png"><img src="docs/images/pve.png" width="54%" align="top" alt="Day 3 PvE report with three encounters and an alternative board that won 250 of 256 simulated fights"></a>
-  <a href="docs/images/formation.png"><img src="docs/images/formation.png" width="41.4%" align="top" alt="Day 4 positioning report comparing the current board, a rearrangement and a stash swap against a 1,000 HP target"></a>
-</p>
-
-<p align="center"><sub>PvE encounters on the left, board layouts and damage curves on the right. The in-game interface is in Chinese. Select either image to enlarge it.</sub></p>
+BazaarCoach is an unofficial plugin for **The Bazaar**. Press <kbd>F9</kbd> to see a report based on your current board and stash. Simulations run locally. You choose encounters, trade items and arrange the board yourself. The in-game interface is in Chinese.
 
 ## Reading the reports
 
-**PvE encounters**<br>
-In the left example, 原位 is the current board and 图中方案 is the layout shown below the results. Both face the same encounter with matching random seeds. The proposed layout won 250 of 256 trials in the third row, shown as 97.7%.
-
-**Item positioning**<br>
-In the right example, swapping in items from the stash reaches 1,000 damage in 8.21 seconds, 1.35 seconds faster than the original board. Drag across the graph to compare cumulative damage at the same instant. The target has no defenses, so its kill rate does not predict PvP wins.
-
-**Shop comparisons**<br>
-Set aside gold with 留金, then compare buying nothing, one item or a pair. Each option can draw from your stash. [View the shop example](docs/usage.md#比较商店方案)
+| Report | What it compares |
+| --- | --- |
+| [PvE encounters](docs/usage.md#野怪对战示例) | Win rates and average time to win for the current and proposed layouts, plus damage and XP progress in losses. |
+| [Item positioning](docs/usage.md#站位优化示例) | Cumulative damage and time to reach a target HP threshold with the original board, a rearrangement or a stash swap. |
+| [Shop purchases](docs/usage.md#比较商店方案) | The cost and damage output of buying nothing, one item or a pair while keeping a gold reserve. |
 
 <details>
 <summary>Trials, search depth and repeat checks</summary>

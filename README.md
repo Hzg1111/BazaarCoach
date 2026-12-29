@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="docs/images/compass.png" width="108" height="108" alt="BazaarCoach 指南针与三张物品牌">
+  <img src="docs/images/compass.png" width="200" height="200" alt="BazaarCoach 指南针与三张物品卡">
   <h1>BazaarCoach</h1>
   <p><strong>《大巴扎》战斗模拟器与站位优化插件</strong></p>
   <p>
@@ -10,24 +10,15 @@
   <p><strong>简体中文</strong> · <a href="README.en.md">English</a>　 /　 <a href="#安装与更新">安装与更新</a> · <a href="docs/usage.md">使用说明</a> · <a href="https://github.com/Hzg1111/BazaarCoach/issues/new?template=bug.yml">问题反馈</a></p>
 </div>
 
-BazaarCoach 是《大巴扎》（The Bazaar）的非官方局内插件。按 <kbd>F9</kbd>，用当前装备、技能和仓库物品估算野怪胜率，比较不同站位和购买方案。模拟在本机完成，买卖、换位和选怪都由玩家手动操作。
+BazaarCoach 是《大巴扎》（The Bazaar）的非官方局内插件。按 <kbd>F9</kbd> 查看基于当前牌面的模拟战报。计算在本机完成，买卖、换位和选怪都由玩家手动操作。
 
-> **仅供参考学习使用。** [游戏官方插件政策](https://playthebazaar.com/mod-policy)明确禁止计算或模拟战斗结果。选怪前的胜率模拟属于此类功能，使用这项功能可能导致账号被暂时或永久封禁。
+## 功能一览
 
-<p align="center">
-  <a href="docs/images/pve.png"><img src="docs/images/pve.png" width="54%" align="top" alt="第 3 天野怪战报，展示三个遭遇和飞车暴徒的换阵方案，图中方案验证 250 胜 6 负"></a>
-  <a href="docs/images/formation.png"><img src="docs/images/formation.png" width="41.4%" align="top" alt="第 4 天站位优化，对照原位、仅换位、仓库换阵三条累计伤害曲线，目标血量 1,000"></a>
-</p>
-
-<p align="center"><sub>左图为野怪对战，右图为站位与伤害曲线。点击图片查看大图。</sub></p>
-
-## 怎么读战报
-
-**选野怪**　左图中，飞车暴徒这一行的「原位」是当前摆法，「图中方案」对应下方的卡牌排列。两套摆法使用同一批随机数对战。图中方案赢了 250 场、输了 6 场，显示为 97.7%。
-
-**调站位**　右图中，仓库换阵打到 1,000 血用时 8.21 秒，比原位快 1.35 秒。拖动伤害曲线可以比较同一时刻的输出。这里测的是无防御靶，达标比例不能当作 PvP 胜率。
-
-**逛商店**　设好留金，比较不买、单买和双买，查看新商品和仓库物品怎样搭配。[商店配阵图解](docs/usage.md#比较商店方案)
+| 战报 | 可以比较什么 |
+| --- | --- |
+| [野怪对战](docs/usage.md#野怪对战示例) | 原位和换阵后的打野胜率、平均击杀时间，以及未获胜时打掉的血量和经验格数。 |
+| [站位优化](docs/usage.md#站位优化示例) | 原位、仅换位和仓库换阵的累计伤害曲线，以及打到同一血线所需的时间。 |
+| [商店配阵](docs/usage.md#比较商店方案) | 设定留金后，比较不买、单买和双买的花费与输出变化。 |
 
 <details>
 <summary>模拟次数、站位档位和重新验证</summary>
