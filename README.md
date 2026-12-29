@@ -1,10 +1,6 @@
 # BazaarCoach
 
-《大巴扎》局内插件，帮你估算打野胜率、优化站位。推荐阵容时也会考虑仓库里的牌。
-
-**[GitHub 下载](https://github.com/Hzg1111/BazaarCoach/releases/latest)** · **[国内下载（CNB）](https://cnb.cool/Hzg1111/BazaarCoach/-/releases)** · Windows 10 / 11 x64 · Steam 版
-
-已安装 **2.1.4 或更高版本**，按 **F9 → 更新 → 检查更新** 即可升级。2.2.1 起会自动选择下载源。如果旧版连不上 GitHub，从国内下载最新版，按下方步骤安装一次。
+The Bazaar·大巴扎 局内插件，帮你估算打野胜率、优化站位。推荐阵容时也会考虑仓库里的牌。
 
 <p align="center">
   <a href="docs/images/pve.png"><img src="docs/images/pve.png" width="54%" align="top" alt="野怪战报示例，飞车暴徒的模拟胜率从原位 37.5% 提升到换阵后的 97.7%，下方显示最终站位"></a>
@@ -22,7 +18,7 @@
 
 1. 先装好 [BazaarPlusPlus（BPP）](https://bazaarplusplus.com/tutorial)，然后退出游戏。
 2. 在发布页下载版本号最新的 `BazaarCoach-版本号-win-x64.zip`，解压后双击 `Install.cmd`。
-3. 进入对局，按 **F9** 或点 BPP 工具栏旁的**双剑**打开战报。
+3. 进入对局，按 **F9** 打开战报。
 
 ## 局内使用
 
@@ -36,6 +32,5 @@
 - **换牌后**　点「重新模拟」更新战报。只想试试站位，可以摆回原样继续看上次的结果。
 - **更新提醒**　点战报顶部的「更新」，可开启「启动时检查更新」。有新版时双剑旁会亮起小圆点。点下载后，等面板显示「等待退出游戏」，再正常退出游戏，约 30 秒后重新启动。
 
-[常见问题与卸载](docs/usage.md) · [反馈问题](https://github.com/Hzg1111/BazaarCoach/issues/new?template=bug.yml) · [更新记录](CHANGELOG.md)
+[常见问题与卸载](docs/usage.md) · [反馈问题](https://github.com/Hzg1111/BazaarCoach/issues/new?template=bug.yml)
 
-选怪前模拟可能带来账号风险，详见[游戏用户协议第 3 节](https://store.steampowered.com/eula/1617400_eula_0)。
