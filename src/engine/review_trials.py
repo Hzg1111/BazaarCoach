@@ -20,17 +20,44 @@ def xp_steps(total, fraction):
     return sum(fraction + 1e-6 >= .1 + .8*i/max(1,total-1) for i in range(total))
 
 
-def progress_info(data, total):
-    if not data:
+def _fraction(value):
+    return type(value) in (int, float) and 0 <= value <= 1
+
+
+def _has_progress(data):
+    return (isinstance(data, dict) and type(data.get("wonMs")) is int and data["wonMs"] >= 0
+            and type(data.get("peak")) is int and data["peak"] >= 0)
+
+
+def progress_info(data, total, wins=None):
+    if not _has_progress(data):
         return None
-    return dict(wonMs=data["wonMs"],peak=data["peak"],maxXp=xp_steps(total,data["fraction"]))
+    result = dict(wonMs=data["wonMs"], peak=data["peak"])
+    if type(total) is not int or total <= 0:
+        return result
+    # fraction and peak still describe non-wins only. The XP range spans
+    # every trial, so even one victory puts the top at the full reward.
+    has_win = wins > 0 if wins is not None else data["wonMs"] > 0
+    high = 1 if has_win else data.get("fraction")
+    low = data.get("minFraction")
+    if _fraction(high):
+        result["maxXp"] = xp_steps(total, high)
+        if _fraction(low) and low <= high:
+            result["minXp"] = xp_steps(total, low)
+    return result
 
 
 def merge_progress(parts):
-    if not parts or not all(parts):
+    if not parts or not all(map(_has_progress, parts)):
         return None
-    return dict(wonMs=sum(p["wonMs"] for p in parts),peak=max(p["peak"] for p in parts),
-                fraction=max(p["fraction"] for p in parts))
+    merged = dict(wonMs=sum(p["wonMs"] for p in parts), peak=max(p["peak"] for p in parts))
+    # Missing telemetry in any batch must stay unknown on subsequent clicks.
+    # Zero is valid and is never filtered out by truthiness.
+    if all(_fraction(p.get("fraction")) for p in parts):
+        merged["fraction"] = max(p["fraction"] for p in parts)
+    if all(_fraction(p.get("minFraction")) for p in parts):
+        merged["minFraction"] = min(p["minFraction"] for p in parts)
+    return merged
 
 
 def _accumulate(previous, sample):
@@ -110,7 +137,7 @@ class Reviews:
                                reasonCode="original",reason="配对验证未超过原位，保留原位")
                 else:
                     row["originalAudit"] = control
-                    row["originalPve"] = progress_info(control.get("pve"),row.get("combatXp"))
+                    row["originalPve"] = progress_info(control.get("pve"),row.get("combatXp"),control["wins"])
             else:
                 row.pop("originalAudit",None)
                 row.update(reasonCode="unverified",reason="缺少同批原位结果，仅作对照")
@@ -118,7 +145,7 @@ class Reviews:
         if audit:
             row["audit"] = audit
             if hp is None:
-                row["pve"] = progress_info(audit.get("pve"),row.get("combatXp"))
+                row["pve"] = progress_info(audit.get("pve"),row.get("combatXp"),audit["wins"])
             full = full and audit["wins"] == audit["samples"]
         row["review"] = "verify" if full else "seek"
 

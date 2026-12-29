@@ -14,7 +14,7 @@ internal sealed class PveView
             return Health > 0 ? "开战生命  " + Health : busy ? "开战生命  计算中…" : "开战生命  未核实";
         }
         internal double Win, Best;
-        internal string Name, Board, Reason, ReasonCode, Estimate;
+        internal string Name, Board, Reason, ReasonCode, Estimate, EncounterTemplate, EncounterTier;
         internal bool Explain { get { return ReasonCode=="risk" || ReasonCode=="uncertain" || ReasonCode=="unverified"; } }
         internal bool Recommended;
         internal double Damage, Seconds;
@@ -24,21 +24,38 @@ internal sealed class PveView
         internal bool Searched;
         internal int BestWins, AuditWins, AuditDraws, AuditTotal;
         internal int OriginalTrials, OriginalWins;
-        internal string Pace="", OriginalPace="";
-        internal int LineCount { get { return (Pace.Length>0?1:0)+(OriginalPace.Length>0?1:0); } }
-        internal static string BattleLine(JToken values, int wins, int samples, int totalXp)
+        internal struct BattleStats
         {
-            if(!(values is JObject) || samples<=0 || wins<0 || wins>samples) return "";
+            internal string Time, Peak, Experience;
+            internal bool HasWins;
+            internal bool Visible { get { return Time!=null; } }
+        }
+        internal BattleStats Pace, OriginalPace;
+        internal static BattleStats BattleLine(JToken values, int wins, int samples, int totalXp)
+        {
+            var stats=new BattleStats();
+            if(!(values is JObject) || samples<=0 || wins<0 || wins>samples) return stats;
             long ms=(long?)values["wonMs"]??-1;
-            int peak=(int?)values["peak"]??-1, xp=(int?)values["maxXp"]??-1;
-            if(ms<0 || peak<0) return "";
-            string line=wins>0?"胜场均 "+(ms/(1000d*wins)).ToString("0.##",CultureInfo.InvariantCulture)+" 秒击杀":"";
-            if(wins==samples) return line+(totalXp>0?"  ·  "+totalXp+" 格经验":"");
-            if(wins>0) line+="  ·  未胜";
-            else line="未击杀  ·  ";
-            line+="最多打掉 "+peak+" 血";
-            if(xp>=0 && totalXp>0) line+="  ·  经验 "+xp+"/"+totalXp+" 格";
-            return line;
+            int peak=(int?)values["peak"]??-1;
+            if(ms<0 || peak<0) return stats;
+            stats.HasWins=wins>0;
+            stats.Time=stats.HasWins?(ms/(1000d*wins)).ToString("0.##",CultureInfo.InvariantCulture)+" 秒":"未击杀";
+            if(wins<samples) stats.Peak=(wins>0?"未胜":"")+"最多打掉 "+peak+" 血";
+            if(totalXp<=0) return stats;
+            int low=wins==samples?totalXp:XpMark(values["minXp"],totalXp);
+            int high=wins>0?totalXp:XpMark(values["maxXp"],totalXp);
+            // A legacy peak is not a lower bound. Never turn a missing or
+            // inconsistent minimum into a single-valued range.
+            if(high>=0)
+                stats.Experience=low<0 || low>high?"经验最高 "+high+" 格":
+                    "经验 "+(low==high?high.ToString():low+"–"+high)+" 格";
+            return stats;
+        }
+        private static int XpMark(JToken token,int total)
+        {
+            int value;
+            return token?.Type==JTokenType.Integer && int.TryParse(token.ToString(),out value) &&
+                value>=0 && value<=total?value:-1;
         }
         internal int VerifyDone, VerifyTotal;
         internal bool AuditFailed;
@@ -101,9 +118,9 @@ internal sealed class PveView
     internal bool Stale, ShowMessage, TargetPending, HealthReplayed;
     internal int ReportId;
     internal int Day, Samples, Tested, Selected, Count, TargetHp, AutoHp, BasisHp;
-    internal static readonly int[] Limits={24,64,128,256,512};
+    internal static readonly int[] Limits={32,64,128,256,512};
     internal static readonly string[] TierNames={"快速","标准","深入","精算","极限"};
-    internal int Limit=24, ReportLimit, Rosters;
+    internal int Limit=Limits[0], ReportLimit, Rosters;
     internal int MicroTested, MicroTotal;
     internal JObject Shop;
     internal bool ChangedTier { get { return ReportLimit>0 && ReportLimit!=Limit; } }
@@ -234,8 +251,6 @@ internal sealed class PveView
                     {
                         row.OriginalPace=Row.BattleLine(item["originalPve"],row.OriginalTrials>0?row.OriginalWins:row.Wins,
                                                        row.OriginalTrials>0?row.OriginalTrials:row.Samples,xp);
-                        if(row.OriginalPace.Length>0) row.OriginalPace="原位  "+row.OriginalPace;
-                        if(row.Pace.Length>0) row.Pace="图中  "+row.Pace;
                     }
                 }
                 if (Rows[n-1].Recommended) recommended = n-1;
@@ -291,20 +306,9 @@ internal sealed class PveView
     {
         get
         {
-            if (Stale) return "调整前战报";
             if (TargetPending) return "按新血量计算";
-            if (Busy) return Reviewing=="verify"?"锁定所选方案":Reviewing=="seek"?"比较新组合":"正在模拟";
-            if (ChangedTier) return "上次 "+Tested+" 套\n待重新模拟";
-            if (Projection && HealthReplayed) return "血量联动已复算\n每套 "+Samples+" 场";
-            if (Projection) return BasisHp+" 血轨迹\n"+Samples+" 场估算";
-            if (Status == "error") return "暂不可用";
-            if (Status != "ready") return "手动模拟";
-            if (Checking) return Current.VerifyDone<0?"等待验证":"后台验证\n"+Current.VerifyDone+"/"+Current.VerifyTotal+" 场";
-            if (Current!=null && Current.AuditFailed) return "验证中断\n可手动重试";
-            if (Current!=null && Current.Audited) return "本阵已验证\n"+Current.AuditTotal+" 场";
-            if (Rosters>0) return Rosters+"阵容 · "+Tested+"站位\n每套已测 "+(Current!=null && Current.Samples>0?Current.Samples:Samples)+" 场";
-            return (Tested > 0 ? "初筛 " + Tested + " 套\n" : "") +
-                (Samples > 0 ? "每套 " + Samples + " 场" : "已完成");
+            if (!Projection || Stale) return "";
+            return HealthReplayed?"复算 "+Samples+" 场":BasisHp+" 血轨迹\n"+Samples+" 场估算";
         }
     }
 }

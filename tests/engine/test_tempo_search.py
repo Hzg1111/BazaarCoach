@@ -68,7 +68,7 @@ class LocalCoverage(unittest.TestCase):
         seen = []
         with patch.object(placements.client_text, "record", lambda c: data[c["id"]]), \
              patch.object(placements.placement_effects, "make_key", return_value=lambda b: tuple(map(tuple,b))):
-            for depth in (24,64,128,256,512):
+            for depth in (24,32,64,128,256,512):
                 result = placements.generate(state, depth)
                 boards = simulation._review_boards(state,result)
                 self.assertEqual(boards[:len(seen)], seen)

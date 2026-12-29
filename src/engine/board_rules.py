@@ -62,7 +62,11 @@ def _occupy(used, start, width, low=0, high=9):
 class Inventory:
     def __init__(self, state, *, check_locks=True):
         selected = set((state.get("state") or {}).get("selection") or ())
+        # Shop trials add candidates, not physical stash slots. The worker
+        # still uses the actual ten-slot bench for effects during combat.
+        trials = set(state.get("_purchase", {}).get("ids", ()))
         self.widths, self.original, self.stash, self.locked = {}, [], [], set()
+        self.trials = set()
         self.warnings = []
         hand, reserve = 0, 0
         for c in state.get("cards") or ():
@@ -80,6 +84,9 @@ class Inventory:
                 self.original.append((key, slot))
                 if check_locks and locked(c):
                     self.locked.add(key)
+            elif c.get("section") == "ShopPreview" and key in trials:
+                self.trials.add(key)
+                self.stash.append(key)
             elif c.get("section") == "Stash":
                 reserve = _occupy(reserve, slot, width)
                 if reserve is None:
@@ -97,6 +104,8 @@ class Inventory:
         self.hand_used = hand.bit_count()
         self.reserve = reserve
         self.minimum = max(0, self.hand_used + reserve.bit_count() - _STASH)
+        if trials != self.trials:
+            raise ValueError("商店候选与实际物品不一致")
 
     def legal(self, board):
         """Check distinct owned instances, real widths, container limits and locks."""
@@ -108,7 +117,10 @@ class Inventory:
             occupied = _occupy(occupied, slot, self.widths.get(k), self.low, self.high)
             if occupied is None:
                 return False
-        return self.locked <= seen and occupied.bit_count() >= self.minimum
+        # In a comparison the player decides which displaced cards to keep.
+        # Regular formation searches retain the physical storage constraint.
+        return self.locked <= seen and (occupied.bit_count() >= self.minimum or
+                                        bool(self.trials) and self.trials <= seen)
 
 
 def space_available(state):

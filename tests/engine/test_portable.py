@@ -95,7 +95,7 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(packet["mode"], "formation")
             self.client.poll("refresh wrong-event")
             run.assert_not_called()
-            for count, limit in ((16, 24), (64, 64)):
+            for count, limit in ((16, 32), (64, 64)):
                 self.client.poll("refresh " + packet["key"])
                 self.client.task[1].result(timeout=2)
                 result = self.client.poll()
@@ -110,13 +110,13 @@ class BridgeTests(unittest.TestCase):
     def test_explicit_search_cap_is_independent_of_samples_and_legal_boards(self):
         request = "refresh " + self.client.poll()["key"]
         with patch.object(simulation, "simulate", side_effect=simulated_formation) as run:
-            for arg in ("limit=", "limit=024", "limit=32", "limit=128.0", "limit=1024", "limit=24 ",
+            for arg in ("limit=", "limit=024", "limit=33", "limit=128.0", "limit=1024", "limit=24 ",
                         "limit=64 5", "limit=128 limit=256", "limit=５１２", "  limit=64", "LIMIT=24"):
                 self.client.poll(request + " " + arg)
             self.client.poll("refresh wrong-event limit=256")
             run.assert_not_called()
             previous = None
-            for limit in (24, 64, 128, 256, 512):
+            for limit in (24, 32, 64, 128, 256, 512):
                 command = f"{request} limit={limit}"
                 for n in (16, 64):
                     running = self.client.poll(command)
@@ -132,7 +132,7 @@ class BridgeTests(unittest.TestCase):
                     self.assertEqual((args["limit"], args["samples"]), (limit, n))
                 self.assertEqual(self.client.poll(command), previous)
                 self.assertIsNone(self.client.task)
-            self.assertEqual(run.call_count, 10)
+            self.assertEqual(run.call_count, 12)
 
     def test_cap_and_cached_hp_survive_failure_and_sale_until_next_event(self):
         request = "refresh " + self.client.poll()["key"]
@@ -269,7 +269,7 @@ class BridgeTests(unittest.TestCase):
         hp=info["autoHp"]
         with patch.object(simulation,"simulate") as simulate:
             out=simulated_formation(self.state,limit=24,samples=16,target_hp=hp)
-            shop=dict(gold=5,rows=[{"name":"baseline"},{"name":"trial"}])
+            shop=dict(offers=[{"name":"offer"}],rows=[{"name":"baseline"},{"name":"trial"}])
             simulate.return_value=dict(out,shop=shop)
             self.client.poll(command)
             self.client.task[1].result(timeout=2)
@@ -280,6 +280,23 @@ class BridgeTests(unittest.TestCase):
         self.state["run"]["hour"]+=1
         self.publish()
         self.assertNotIn("shop",self.client.poll())
+
+    def test_seeking_on_the_held_tab_rebuilds_shop_with_the_new_trial_count(self):
+        from threading import Event
+        self.state["state"]["name"]="Encounter"
+        self.state["cards"][-1].update(section="Shop",owner=None,attributes={})
+        self.state["player"]["attributes"]["Gold"]=0
+        self.publish()
+        info=self.client.poll()
+        hp=info["autoHp"]
+        search=bridge.review_trials.Request(1,(("a",3),),hp,75613,False)
+        with patch.object(simulation,"simulate",side_effect=simulated_formation), \
+                patch.object(bridge.shop_compare,"compare",wraps=bridge.shop_compare.compare) as comparison:
+            result=self.client._run(self.state,self.client.event,Event(),True,hp,32,None,search)
+            self.assertEqual(comparison.call_count,1)
+            self.assertTrue(result["_seeking"])
+            self.assertEqual(result["shop"]["samples"],64)
+            self.assertEqual(result["shop"]["offers"][0]["name"],"offer")
 
     def test_pve_cannot_override_enemy_health(self):
         with self.assertRaises(ValueError):

@@ -37,4 +37,4 @@ class ShortlistTests(unittest.TestCase):
         families = [("sword+wheel", "sword"), ("sword+scope", "sword"), ("cannon", "cannon")]
         self.assertEqual(lineup_compare.diverse([0, 1, 2], families, 2), [0, 2])
         self.assertEqual(lineup_compare.diverse([0, 1, 2], families, 3), [0, 2, 1])
-        self.assertEqual([lineup_compare.extra_slots(n) for n in (24, 64, 128, 256, 512)], [0, 0, 1, 2, 3])
+        self.assertEqual([lineup_compare.extra_slots(n) for n in (24, 32, 64, 128, 256, 512)], [0, 0, 0, 1, 2, 3])

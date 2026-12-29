@@ -228,7 +228,7 @@ def local_moves(original, widths, low, high, directional, neighbor):
         yield tuple(layout)
 
 
-def weave(state, original, widths, generated, key_for, limit, search):
+def weave(state, original, widths, generated, key_for, limit, search, *, micro_keys=None):
     """Reserve 128 places by depth 512, regardless of card definitions.
 
     n <= 10 tokens, including empty sockets. There are at most n(n-1)/2
@@ -245,6 +245,8 @@ def weave(state, original, widths, generated, key_for, limit, search):
         if key != baseline:
             pool.setdefault(key, board)
     search["microTotal"] = len(pool)
+    if micro_keys is not None:
+        micro_keys.update(pool)
     if not pool:
         search["microTested"] = 0
         return generated

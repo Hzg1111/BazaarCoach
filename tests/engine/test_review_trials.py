@@ -3,12 +3,14 @@ from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 import sys
+import time
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src" / "engine"))
 import lineup_compare
 import placements
+import pve_bridge
 import review_trials as rev
 import simulation
 
@@ -60,11 +62,63 @@ class Copies(unittest.TestCase):
             selected = lineup_compare.include_copies([0, first], {first: [other, other]})
             self.assertEqual(selected, [0, first, other])
 
+    def test_displaced_same_slot_trials_only_fill_spare_capacity(self):
+        base = (("B", 4),)
+        silver = (("B", 4), ("Z", 5))
+        bronze = (("B", 4), ("A", 5))
+        alternate = (("B", 4), ("Z", 5), ("A", 6))
+        prior = dict.fromkeys([base, silver, bronze])
+        variants = placements._copies(self.state, dict(A=1, Z=1, B=1))
+        pairs = placements._comparable_variants(self.state, variants)
+        for limit, expected in [(2, []), (3, []), (4, [silver, bronze]), (5, [silver, bronze])]:
+            with self.subTest(limit=limit):
+                candidate = dict.fromkeys([base, alternate])
+                placements._restore_pairs(prior, candidate, pairs, lambda b:b, limit)
+                self.assertEqual(list(candidate), [base, alternate, *expected])
+                self.assertLessEqual(len(candidate), limit)
+        self.assertEqual(list(prior), [base, silver, bronze])
+        for kept, missing in [(silver, bronze), (bronze, silver)]:
+            chosen = dict.fromkeys([base, alternate, kept])
+            placements._restore_pairs(prior, chosen, pairs, lambda b:b, 4)
+            self.assertEqual(list(chosen), [base, alternate, kept, missing])
+        # Never synthesize a candidate that failed the initial legality check.
+        chosen = dict.fromkeys([base, alternate, silver])
+        placements._restore_pairs({silver:None}, chosen, pairs, lambda b:b, 5)
+        self.assertNotIn(bronze, chosen)
+
+    def test_restoration_respects_effect_equivalence_and_distinct_copy_stats(self):
+        variants = {"A": (("Z",), True), "Z": (("A",), False)}
+        def compare(left, right):
+            state = dict(cards=[left, right])
+            return placements._comparable_variants(state, variants)
+        left = fish("A", "Bronze", 0, BuyPrice=2, CooldownMax=5000, Ammo=0, DamageAmount=16)
+        right = fish("Z", "Bronze", 1, BuyPrice=4, CooldownMax=5000, Ammo=0, DamageAmount=16,
+                     PercentChargeReduction=0)
+        self.assertEqual(compare(left, right), {})
+        for key, value in (("DamageAmount", 30), ("Ammo", 1), ("CooldownMax", 3000)):
+            alternative = dict(right, attributes=dict(right["attributes"], **{key:value}))
+            self.assertEqual(set(compare(left, alternative)), {"A", "Z"})
+        self.assertTrue(compare(dict(left, enchant="Fiery"), dict(right, enchant="Icy")))
+        silver = (("B", 3), ("Z", 4))
+        moved = (("B", 5), ("Z", 6))
+        bronze = (("B", 3), ("A", 4))
+        chosen = dict.fromkeys([moved])
+        placements._restore_pairs(dict.fromkeys([silver, bronze]), chosen, variants,
+                                  lambda board:tuple(k for k, _ in board), 4)
+        self.assertEqual(list(chosen), [moved, bronze])
+
 
 def raw(layout, wins, samples=16, failed=False):
     return dict(layout=layout, enemy=0, outcomes="W"*wins+"L"*(samples-wins),
                 opening_hp=650, hp=40, enemy_hp=50, ms=16000, shield=0, crits=0,
                 storm=0, errors=[], unsupported=["unknown"] if failed else [])
+
+
+def tally(wins, minimum, fraction):
+    """One complete follow-up group against a 650 HP target."""
+    return dict(samples=256, wins=wins, draws=0, losses=256-wins,
+                pve=dict(wonMs=wins*2000, peak=round(650*fraction),
+                         fraction=fraction, minFraction=minimum))
 
 
 class Review(unittest.TestCase):
@@ -78,7 +132,7 @@ class Review(unittest.TestCase):
                                                            fish("reserve", "Silver", 0)])
         self.batches = []
 
-    def verify(self, request, fail=False, corrupt=False):
+    def verify(self, request, fail=False, corrupt=False, *, batch_rows=None, progress=None):
         @contextmanager
         def worker(packet, warnings, timeout):
             self.assertEqual(packet["layouts"], [self.current, tuple(self.chosen)])
@@ -86,6 +140,11 @@ class Review(unittest.TestCase):
                 self.batches.append(batch)
                 self.assertEqual(batch["pairs"], [[1, 0], [0, 0]])
                 n = batch["samples"]
+                if batch_rows is not None:
+                    self.assertTrue(batch["pveStats"])
+                    self.assertEqual(batch["background"], progress is not None)
+                    start = (batch["seed"] - request.seed) // 7919
+                    return batch_rows(start + n, n)
                 row = raw(1, n, n, failed=corrupt)
                 if fail and len(self.batches) == 1:
                     row["outcomes"] = "LD" + "W"*(n-2)
@@ -95,7 +154,95 @@ class Review(unittest.TestCase):
         with patch("opponents.choose", return_value=pool), \
              patch("battle_engine.request", side_effect=lambda s, b, e, w: dict(layouts=b)), \
              patch("battle_engine.worker", worker):
-            return rev.verify(self.state, request, lambda: True)
+            return rev.verify(self.state, request, lambda: True, progress=progress)
+
+    def test_xp_range_uses_wins_even_at_zero_ms_and_never_invents_missing_marks(self):
+        stats = dict(wonMs=0, peak=325, fraction=.5, minFraction=.1)
+        self.assertEqual(rev.progress_info(stats, 3, 0), dict(wonMs=0, peak=325, minXp=1, maxXp=2))
+        self.assertEqual(rev.progress_info(stats, 3, 1), dict(wonMs=0, peak=325, minXp=1, maxXp=3))
+        for bad in (None, False, -.01, 1.01, float("nan"), .8):
+            with self.subTest(minimum=bad):
+                info = rev.progress_info(dict(stats, minFraction=bad), 3, 0)
+                self.assertEqual(info, dict(wonMs=0, peak=325, maxXp=2))
+        self.assertEqual(rev.progress_info(stats, None, 0), dict(wonMs=0, peak=325))
+        self.assertIsNone(rev.progress_info(None, 3, 1))
+
+    def test_manual_and_background_xp_match_including_one_zero_mark_draw(self):
+        # The same seeds draw at trial 64 and lose at trial 192. All other
+        # candidate fights win. The original never wins, dealing 239–412 HP.
+        def pairs(end, n):
+            outcome = {64: "D", 192: "L"}.get(end, "W")
+            candidate = raw(1, n, n)
+            candidate["outcomes"] = "W"*(n-1) + outcome
+            candidate["pve"] = dict(wonMs=candidate["outcomes"].count("W")*2000,
+                                    peak=325 if outcome == "L" else 0,
+                                    fraction=.5 if outcome == "L" else 0,
+                                    minFraction={"D": 0, "L": .5, "W": 1}[outcome])
+            peak = 412 if end == 128 else 239
+            original = raw(0, 0, n)
+            original["pve"] = dict(wonMs=0, peak=peak, fraction=peak/650, minFraction=239/650)
+            return [candidate, original]
+
+        row = self.report["rows"][0]
+        row.update(combatXp=4, pve=dict(wonMs=16000, peak=0, minXp=4, maxXp=4),
+                   originalPve=dict(wonMs=0, peak=0, minXp=0, maxXp=0))
+        request = self.tracker.request(self.report, 3)
+        manual = self.verify(request, batch_rows=pairs)
+        ticks = []
+        background = self.verify(request, batch_rows=pairs, progress=ticks.append)
+        self.assertEqual([b["samples"] for b in self.batches], [64]*4 + [32]*8)
+        self.assertEqual(ticks, [64, 128, 192])
+        self.assertEqual(manual, background)
+        self.assertEqual(background["pve"], dict(wonMs=254*2000, peak=325, fraction=.5, minFraction=0))
+        self.assertEqual((background["wins"], background["draws"], background["losses"]), (254, 1, 1))
+        self.assertEqual(row["pve"]["minXp"], 4)
+        self.tracker.apply(self.report, request, background)
+        self.assertEqual(row["audit"]["samples"], 256)
+        self.assertEqual(row["pve"], dict(wonMs=254*2000, peak=325, minXp=0, maxXp=4))
+        self.assertEqual(row["originalPve"], dict(wonMs=0, peak=412, minXp=2, maxXp=3))
+
+    def test_later_round_extends_only_the_follow_up_sample_range(self):
+        row = self.report["rows"][0]
+        row.update(combatXp=3, originalPve=dict(wonMs=0, peak=0, minXp=0, maxXp=0))
+        first = dict(tally(256, 1, 0), original=tally(0, .5, .6))
+        self.tracker.apply(self.report, self.tracker.request(self.report, 3), first)
+        self.assertEqual(row["pve"], dict(wonMs=256*2000, peak=0, minXp=3, maxXp=3))
+        self.assertEqual(row["originalPve"], dict(wonMs=0, peak=390, minXp=2, maxXp=2))
+        second = dict(tally(255, .5, .5), original=tally(0, .2, .9))
+        self.tracker.apply(self.report, self.tracker.request(self.report, 3), second)
+        self.assertEqual((row["samples"], row["audit"]["samples"], row["originalAudit"]["samples"]),
+                         (16, 512, 512))
+        self.assertEqual(row["pve"], dict(wonMs=511*2000, peak=325, minXp=2, maxXp=3))
+        self.assertEqual(row["originalPve"], dict(wonMs=0, peak=585, minXp=1, maxXp=3))
+
+    def test_missing_batch_floor_stays_unknown_after_more_clicks(self):
+        new = dict(wonMs=0, peak=325, fraction=.5, minFraction=.1)
+        old = dict(wonMs=0, peak=585, fraction=.9)
+        mixed = rev.merge_progress([new, old, new])
+        self.assertEqual(mixed, old)
+        row = self.report["rows"][0]
+        row["combatXp"] = 3
+        for number in range(3):
+            group = dict(tally(256, 1, 0), original=tally(0, .1, .5))
+            if number == 1:
+                group["original"]["pve"] = mixed
+            self.tracker.apply(self.report, self.tracker.request(self.report, 3), group)
+            self.assertEqual(row["pve"]["minXp"], 3)
+            if number:
+                self.assertNotIn("minFraction", row["originalAudit"]["pve"])
+                self.assertEqual(row["originalPve"], dict(wonMs=0, peak=585, maxXp=3))
+        self.assertEqual(row["originalAudit"]["samples"], 768)
+
+    def test_missing_telemetry_does_not_resurface_as_a_partial_range(self):
+        row = self.report["rows"][0]
+        row["combatXp"] = 3
+        for number in range(2):
+            result = dict(tally(256, 1, 0), original=tally(0, .1, .5))
+            if number == 0:
+                result.pop("pve")
+            self.tracker.apply(self.report, self.tracker.request(self.report, 3), result)
+            self.assertIsNone(row["pve"])
+            self.assertEqual(row["originalPve"], dict(wonMs=0, peak=325, minXp=1, maxXp=2))
 
     def test_lock_pairs_only_selected_copy_and_original_with_fresh_seeds(self):
         for count in (256, 512):
@@ -157,8 +304,7 @@ class Review(unittest.TestCase):
             self.tracker.bind(report, [self.current, [(challenger, 6)]])
             request = self.tracker.request(report, 3)
             def record(w):
-                return dict(samples=256, wins=w, draws=0, losses=256-w,
-                            pve=dict(wonMs=w*2000, peak=100, fraction=.5))
+                return tally(w, 1, 0) if w == 256 else tally(w, .1, .5)
             self.tracker.apply(report, request, dict(record(wins), original=record(prior)))
             return row
 
@@ -172,10 +318,42 @@ class Review(unittest.TestCase):
         self.assertEqual((second["audit"]["wins"], second["audit"]["samples"]), (336, 512))
         self.assertEqual(second["review"], "seek")
         self.assertEqual(second["pve"]["wonMs"], 336*2000)
+        self.assertEqual((second["pve"]["minXp"], second["pve"]["maxXp"]), (1, 3))
         third = apply("B", 256, 200)
         self.assertEqual(third["originalAudit"]["wins"], 280)
         self.assertEqual(third["originalAudit"]["samples"], 512)
         self.assertEqual(third["audit"]["wins"], 512)
+        self.assertEqual(third["pve"]["minXp"], 3)
+
+    def test_next_event_cannot_reuse_xp_from_the_same_slot_and_board(self):
+        self.report["rows"][0]["combatXp"] = 3
+        self.tracker.apply(self.report, self.tracker.request(self.report, 3),
+                           dict(tally(256, 1, 0), original=tally(0, .1, .5)))
+        client = pve_bridge.Bridge(Path(__file__), "test")
+        self.addCleanup(client.close)
+        monsters = [dict(id=f"m{i}", type="CombatEncounter", name="same") for i in range(3)]
+        state = dict(source="coach_snapshot", session="test", seq=2, t=int(time.time()*1000),
+                     state=dict(name="Choice", selection=[c["id"] for c in monsters]),
+                     cards=self.state["cards"] + monsters, run=dict(day=1, hour=3),
+                     player=dict(hero="Vanessa", attributes=dict(Level=1, HealthMax=650)))
+        client.event = pve_bridge._event(dict(state, run=dict(day=1, hour=2)))
+        self.assertIsNotNone(client.event)
+        client.reviews = self.tracker
+        with patch.object(pve_bridge, "_snapshot", return_value=state), \
+             patch.object(pve_bridge, "_information", return_value={}):
+            client._observe()
+        self.assertEqual(client.event, pve_bridge._event(state))
+        row = dict(index=3, samples=16, bestWins=16, _layoutId=1, combatXp=4,
+                   pve=dict(wonMs=32000, peak=0, minXp=4, maxXp=4))
+        report = dict(mode="pve", rows=[row])
+        client.reviews.bind(report, [self.current, self.chosen])
+        self.assertNotIn("audit", row)
+        self.assertNotIn("originalAudit", row)
+        self.assertEqual(row["pve"]["wonMs"], 32000)
+        client.reviews.apply(report, client.reviews.request(report, 3),
+                             dict(tally(255, .2, .2), original=tally(0, 0, 0)))
+        self.assertEqual(row["pve"], dict(wonMs=255*2000, peak=130, minXp=1, maxXp=4))
+        self.assertEqual(row["originalPve"], dict(wonMs=0, peak=0, minXp=0, maxXp=0))
 
     def test_mismatched_and_superseded_pairs_never_enter_audit(self):
         req = self.tracker.request(self.report, 3)

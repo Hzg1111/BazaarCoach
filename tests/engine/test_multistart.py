@@ -60,7 +60,7 @@ class MultiStart(unittest.TestCase):
     def check_depths(self, sizes, reserves, low=0):
         self.position(sizes, reserves, low)
         previous = []
-        for limit in (24, 64, 65, 128, 256, 512):
+        for limit in (24, 32, 64, 65, 128, 256, 512):
             with self.subTest(limit=limit):
                 with patch.object(simulation, "_starts", wraps=simulation._starts) as select:
                     result = placements.generate(self.state, limit, probe_leaders=leaders)

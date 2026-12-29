@@ -59,12 +59,13 @@ public sealed class PvePlugin : BaseUnityPlugin
                 new AcceptableValueList<string>("F9","F1","F2","F3","F4","F5","F6",
                     "F7","F8","F10","F11","F12"))).Value;
         shortcut=(Key)Enum.Parse(typeof(Key),configured);
-        searchLimit=Config.Bind("Simulation","CandidateLimit",24,
+        searchLimit=Config.Bind("Simulation","CandidateLimit",PveView.Limits[0],
             new ConfigDescription("站位和野怪模拟的候选上限，可在战报左下角切换。",
                 new AcceptableValueList<int>(PveView.Limits)));
+        if(searchLimit.Value==24) searchLimit.Value=PveView.Limits[0];
         panelFrame=Config.Bind("Display","PanelFrame","","记住面板位置、商店宽度和高度，双击边框复位。");
         reportScale=Config.Bind("Display","ReportScale",ReportSize.Default,
-            new ConfigDescription("战报缩放百分比，点击标题栏的百分比恢复默认。Report size in percent.",
+            new ConfigDescription("拖动边框缩放战报，双击标题栏或边框复位。Report size in percent.",
                 new AcceptableValueRange<int>(ReportSize.Min,ReportSize.Max)));
         var auto=Config.Bind("Updates","CheckOnStartup",false,"游戏启动后检查一次正式版，仅提醒，不自动下载。");
         var pending=Config.Bind("Updates","PendingVersion","","等待退出游戏后安装的版本。");
@@ -186,6 +187,7 @@ public sealed class PvePlugin : BaseUnityPlugin
                     // The page closed. No popups or calculations at the next event.
                     Hide(); Release(); return;
                 }
+                page.BindPortraits(view);
                 if(shown) hud.Paint(view);
                 if(view.Status=="idle" || view.Status=="error") Release();
             }

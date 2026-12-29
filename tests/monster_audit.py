@@ -113,6 +113,65 @@ def profile(db, kind, day):
         state=dict(selection=[]), run=dict(day=day, hour=3)), [list(positions.items())]
 
 
+def progress_controls(engine, state, layouts, thug, qomatz):
+    """Replay each seed in isolation. Derive both extrema without reading a per-trial minimum."""
+    results = {}
+    seed, samples = 41813, 8
+    # A single shot either crits or hits normally. Qomatz heals to full.
+    # Thug opens at 5760, has 5880 for the delayed shot and later grows beyond that.
+    for label, target, damage, cooldown, maximum, outcomes, peaks in (
+        ("healing", qomatz, 221, 3000, 2750, "L", {221, 442}),
+        ("growing_hp", thug, 1200, 5500, 5880, "L", {1200, 2400}),
+        ("zero", thug, 0, 3000, 5760, "L", {0}),
+        ("mixed", thug, 3000, 3000, 5760, "LW", {3000}),
+        ("timeout", thug, 3000, 3000, 5760, "DW", {3000}),
+    ):
+        shot = deepcopy(state)
+        rifle, = shot["cards"]
+        rifle["attributes"] = dict(DamageAmount=damage, CooldownMax=cooldown, CritChance=50)
+        if label == "timeout":
+            # Let the nonlethal shot draw instead of losing. Keep the monster intact.
+            shot["player"]["attributes"].update(Health=100000, HealthMax=100000)
+        packet = engine.request(shot, layouts, [deepcopy(target)], [])
+        if label == "timeout":
+            packet["mode"] = deepcopy(packet["mode"])
+            packet["mode"]["Sandstorm"]["CountdownStartTime"] = 1000000
+        with engine.worker(packet, []) as call:
+            def replay(start, count):
+                row, = call(dict(pairs=[[0, 0]], samples=count, seed=start, pveStats=True))
+                require(not row["errors"] and not row["unsupported"] and len(row["outcomes"]) == count,
+                        (label, row))
+                return row
+
+            batch = replay(seed, samples)
+            trials = [replay(seed + i*7919, 1) for i in range(samples)]
+        require(batch["outcomes"] == "".join(t["outcomes"] for t in trials) and
+                set(batch["outcomes"]) == set(outcomes), (label, batch))
+        failed = [t for t in trials if t["outcomes"] != "W"]
+        require({t["offense"] for t in failed} == peaks, (label, failed))
+        if label == "healing":
+            require(all(t["enemy_hp"] == maximum for t in failed), "Qomatz did not recover")
+        if label == "growing_hp":
+            require(all(t["opening_hp"] < maximum < t["enemy_hp"] + t["offense"]
+                        for t in failed), "Thug's HP must change before and after the shot")
+        earned = []
+        won_ms = 0
+        for t in trials:
+            won = t["outcomes"] == "W"
+            peak = 0 if won else t["offense"]
+            fraction = peak / maximum
+            earned.append(1 if won else fraction)
+            duration = t["ms"] + 50 if won else 0
+            won_ms += duration
+            require(t["pve"] == dict(wonMs=duration, peak=peak, fraction=fraction,
+                                     minFraction=earned[-1]), (label, t))
+        expected = dict(wonMs=won_ms, peak=max(peaks), fraction=max(peaks)/maximum,
+                        minFraction=min(earned))
+        require(batch["pve"] == expected, (label, expected, batch))
+        results[label] = dict(outcomes=batch["outcomes"], **expected)
+    return results
+
+
 def controls(db, cs, engine, opponents, encounters):
     """Counterfactual tests. Within a pair the target, slot index, board and seed stay fixed."""
     by_name = {c["InternalName"]: key for key, c in encounters.items()}
@@ -186,14 +245,18 @@ def controls(db, cs, engine, opponents, encounters):
         progress=row["pve"]
         if outcome=="L":
             require(progress["wonMs"]==0 and progress["peak"]==5759 and
-                    abs(progress["fraction"]-5759/5760)<1e-7,("Peak loss before recovery",progress))
+                    abs(progress["fraction"]-5759/5760)<1e-7 and
+                    progress["minFraction"]==5759/5760,("Peak loss before recovery",progress))
         else:
-            require(progress["wonMs"]==(row["ms"]+50)*16 and progress["peak"]==0,
+            require(progress["wonMs"]==(row["ms"]+50)*16 and progress["peak"]==0 and
+                    progress["fraction"]==0 and progress["minFraction"]==1,
                     ("Win timing",progress))
         require(not row["unsupported"] and not row["errors"] and row["opening_hp"] == 5760
                 and row["outcomes"] == outcome * 16, ("Thug HP threshold", damage, row))
         changes["thug_one_shot"][str(damage)] = dict(opening_hp=row["opening_hp"],
                                                       wins=row["outcomes"].count("W"), samples=16)
+    qomatz = opponents._monster(by_name["[Jungle Expedition] Qomatz"], 1, [])
+    changes["pve_progress"] = progress_controls(engine, state, layouts, thug, qomatz)
 
     # Swap the aura recipient. Damage must not stick to the initial leftmost weapon.
     owned = []

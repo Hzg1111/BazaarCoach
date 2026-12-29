@@ -228,7 +228,7 @@ def offense_probe(run, indices, target, probe, seed, profile_hp, dependent):
 def compare(run, names, enemies, samples, probe, seed, preview,
             weapon_counts, review_boards, source_names, *, timeline=False, profile_hp=None, families=None,
             packet=None, bound=None, probe_seed=None, peers=None, seeking=False, protect_adjacent=False,
-            prefix=(), tradeoff=None):
+            prefix=(), tradeoff=None, duels=(), final_filter=None):
     """Shortlist for both damage and survival, using only owned equipment."""
     count = len(names)
     target = len(enemies)
@@ -241,8 +241,11 @@ def compare(run, names, enemies, samples, probe, seed, preview,
 
     # Run offense probes for *all* candidates, not just winners against monsters.
     trials = list(prefix)
-    trials.extend(offense_probe(run, range(len(prefix), count), target, probe, probe_seed,
-                                profile_hp, dependent))
+    done = {r["layout"] for r in prefix}
+    if len(done)<count:
+        trials.extend(offense_probe(run, [i for i in range(count) if i not in done],
+                                    target, probe, probe_seed, profile_hp, dependent))
+    trials.sort(key=lambda r:r["layout"])
     probe_samples = min(6, probe) if profile_hp else probe
     if profile_hp:
         _profiles(trials, profile_hp, probe_samples, dependent=dependent, run=run, seed=probe_seed, bound=bound)
@@ -289,6 +292,11 @@ def compare(run, names, enemies, samples, probe, seed, preview,
 
     if protect_adjacent or count >= 512:
         selected.update(i for i in adjacent_trials(review_boards) if i in field)
+    # Pair comparisons bypass roster deduplication. The unmodified seed and
+    # its challengers always face the same fresh draws and reference enemies.
+    for parent, other, _ in duels:
+        if parent in field and other in field:
+            selected.update((parent, other))
     selected.update(i for i in include_copies(sorted(selected), peers) if i in field)
     validation_seed = seed + 1013904223
     batch = dict(pairs=[[i,target] for i in sorted(selected)], samples=samples,
@@ -334,9 +342,13 @@ def compare(run, names, enemies, samples, probe, seed, preview,
     for i, row in measured.items():
         row["stable"] = bool(i and 0 in measured and row["wins"] >= measured[0]["wins"]
                              and reliable_gain(speed[0], speed[i], comparison_count))
+    # All probes, confirmations and stability checks have finished.
+    # Apply the same exclusions to both routes into the HUD and its cache.
+    blocked = final_filter(measured, speed) if final_filter else []
+    excluded = {i for i, _, _ in blocked}
     comparisons = []
     for group in formations:
-        choices = [i for i in group["indices"] if i in measured]
+        choices = [i for i in group["indices"] if i in measured and i not in excluded]
         if not choices:
             continue
         # Prefer the fastest option that does not lose reference wins, even
@@ -357,4 +369,6 @@ def compare(run, names, enemies, samples, probe, seed, preview,
                       formation_review=True, review_counts={g["name"]:len(g["indices"]) for g in formations})
     if timeline:
         comparison["comparisons"] = comparison_count
+    if blocked:
+        comparison["review"] = dict(blocked=blocked)
     return comparison

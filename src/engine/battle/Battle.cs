@@ -66,7 +66,10 @@ sealed class Side
     internal void PrepareBenches(Dictionary<string,int>[] layouts, Dictionary<Card,CardInstance> inspected)
     {
         bool WasOnBoard(Card c) => layouts[0].ContainsKey(c.Id);
-        var items = Cards.Where(c => c.Type == "Item")
+        // Products are tested directly in hand. They must not give a stash
+        // aura to the calibration board or consume its real storage.
+        bool preview = Cards.Any(c => c.Purchased);
+        var items = Cards.Where(c => c.Type == "Item" && !c.Purchased)
             .OrderBy(WasOnBoard).ThenByDescending(c => WasOnBoard(c) ? (int)inspected[c].Size : 0)
             .ThenBy(c => c.Slot).ToArray();
         foreach (var layout in layouts)
@@ -77,6 +80,20 @@ sealed class Side
             // Keep the original stash neighbours. Cards leaving the hand fill
             // free spaces, largest first. Only compact a fragmented bench.
             var stored = items.Where(c => !layout.ContainsKey(c.Id)).ToArray();
+            if (preview)
+            {
+                // Existing stash cards have priority, then displaced items
+                // in the usual order. Unstored cards have no effects or sale
+                // proceeds. Nothing occupies an eleventh slot.
+                int space = 10;
+                stored = stored.Where(c =>
+                {
+                    int width = (int)inspected[c].Size;
+                    if (width > space) return false;
+                    space -= width;
+                    return true;
+                }).ToArray();
+            }
             foreach (var c in stored)
             {
                 int width = (int)inspected[c].Size;
@@ -497,6 +514,9 @@ public sealed class Session
                 long wonMs = 0;
                 int peak = 0;
                 double fraction = 0;
+                // A win earns every mark. For a loss or draw, use that
+                // fight's high-water fraction, measured before any recovery.
+                double minFraction = 1;
                 foreach (var t in trials)
                 {
                     // The recorded duration counts the first frame at t=0 too.
@@ -505,10 +525,13 @@ public sealed class Session
                     {
                         peak = Math.Max(peak,t.Missing);
                         fraction = Math.Max(fraction,t.Fraction);
+                        minFraction = Math.Min(minFraction,t.Fraction);
                     }
                 }
                 var details = JObject.FromObject(row);
                 details["pve"] = JObject.FromObject(new { wonMs, peak, fraction });
+                if (row.errors.Length == 0 && !row.outcomes.Contains('X'))
+                    details["pve"]["minFraction"] = minFraction;
                 return (object)details;
             }
             if (!timeline || enemies[pair[1]].Monster) return (object)row;

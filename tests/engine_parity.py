@@ -19,29 +19,69 @@ import card_stats
 import simulation
 
 
-def compare(before, after, path):
+LEGACY_PVE = frozenset(("wonMs", "peak", "fraction"))
+CURRENT_PVE = LEGACY_PVE | {"minFraction"}
+
+
+def check_progress(row, allow_legacy):
+    """Accept a historical format only on the independent baseline side."""
+    if allow_legacy and "pve" not in row:
+        return frozenset()  # Workers predating all reward telemetry.
+    p = row.get("pve")
+    need(isinstance(p, dict), f"Missing PvE progress: {row}")
+    fields = frozenset(p)
+    need(fields == CURRENT_PVE or (allow_legacy and fields == LEGACY_PVE), f"Wrong PvE fields: {p}")
+    outcomes = row["outcomes"]
+    need(type(p["wonMs"]) is int and p["wonMs"] >= 0 and (p["wonMs"] > 0) == ("W" in outcomes),
+         f"Inconsistent winning time: {outcomes} {p}")
+    need(type(p["peak"]) is int and p["peak"] >= 0 and
+         type(p["fraction"]) in (int, float) and 0 <= p["fraction"] <= 1, f"Invalid loss peak: {p}")
+    failed = outcomes.count("L") + outcomes.count("D")
+    if not failed:
+        need(p["peak"] == p["fraction"] == 0, f"All wins credited a loss: {p}")
+    if fields == CURRENT_PVE:
+        low = p["minFraction"]
+        need(type(low) in (int, float) and 0 <= low <= 1, f"Invalid PvE minimum: {p}")
+        need(low <= p["fraction"] if failed else low == 1, f"Wrong PvE minimum: {outcomes} {p}")
+        if failed == 1:
+            need(low == p["fraction"], f"Single loss or draw produced two extrema: {p}")
+    return fields
+
+
+def compare(before, after, path, shared=CURRENT_PVE):
     """Find the first changed field, preserving sample order and numeric types."""
     if type(before) is type(after):
+        # Keep complete worker results in the Python pipeline. Only project
+        # the comparison onto the fields emitted by the historical worker.
+        if shared != CURRENT_PVE and isinstance(after, dict) and isinstance(after.get("pve"), dict):
+            after = after.copy()
+            if shared:
+                after["pve"] = {key: after["pve"][key] for key in shared}
+            elif "pve" in before:
+                after["pve"] = None  # _summary includes this key even for pre-telemetry workers.
+            else:
+                del after["pve"]
         if isinstance(before, dict) and before.keys() == after.keys():
             for key in before:
-                compare(before[key], after[key], f"{path}.{key}")
+                compare(before[key], after[key], f"{path}.{key}", shared)
             return
         if isinstance(before, (tuple, list)) and len(before) == len(after):
             for i, (a, b) in enumerate(zip(before, after)):
-                compare(a, b, f"{path}[{i}]")
+                compare(a, b, f"{path}[{i}]", shared)
             return
         if not isinstance(before, (tuple, list, dict)) and before == after:
             return
     raise AssertionError(f"{path}: {reprlib.repr(before)} != {reprlib.repr(after)}")
 
 
-def run(dll, fixtures, phases):
+def run(dll, fixtures, phases, *, allow_legacy=False):
     # The warm-worker key uses mtimes, so even distinct DLLs can share a key.
     battle_engine.close_idle_worker()
     battle_engine.HOME, battle_engine.WORKER = dll.parent, dll
     battle_engine.dependencies()
     worker = battle_engine.worker
     traces = {}
+    formats = set()
 
     @contextmanager
     def record(packet, warnings, *, timeout):
@@ -51,15 +91,9 @@ def run(dll, fixtures, phases):
 
             def batch(request):
                 rows = execute(request)
-                # Older workers have no optional reward telemetry. Check it
-                # against the paired outcomes, then compare every shared field.
                 if request.get("pveStats"):
                     for row in rows:
-                        progress = row.pop("pve", None)
-                        if progress is not None:
-                            assert set(progress)=={"wonMs","peak","fraction"}
-                            assert (progress["wonMs"]>0)==("W" in row["outcomes"])
-                            assert progress["peak"]>=0 and 0<=progress["fraction"]<=1
+                        formats.add(check_progress(row, allow_legacy))
                 # simulation._track_coverage merges earlier warnings into these rows.
                 trace["batches"].append(deepcopy((request, rows)))
                 return rows
@@ -77,7 +111,8 @@ def run(dll, fixtures, phases):
                     trace["report"] = report
     finally:
         battle_engine.close_idle_worker()
-    return traces
+    need(len(formats) == 1, f"{dll}: absent or inconsistent PvE progress formats: {formats}")
+    return traces, formats.pop()
 
 
 def check(name, trace):
@@ -86,6 +121,8 @@ def check(name, trace):
     need(any(x.keys() == base and x != layouts[0] for x in layouts), f"{name}: no pure move")
     need(any(x.keys() - base for x in layouts), f"{name}: no stash item")
     batches = trace["batches"]
+    if name.startswith("pve/"):
+        need(any(req.get("pveStats") and rows for req, rows in batches), f"{name}: no PvE validation")
     for benchmark in ([False, True] if name.startswith("formation/") else [False]):
         seeds = {req["seed"] for req, rows in batches if rows and bool(req.get("benchmark")) == benchmark}
         need(len(seeds) >= 2, f"{name}: missing probe or validation for benchmark={benchmark}")
@@ -114,7 +151,7 @@ def main():
     baseline.add_argument("--before", type=Path, help="Independent baseline worker")
     baseline.add_argument("--repeat", action="store_true", help="Replay in two fresh processes of the same build")
     parser.add_argument("--pwsh", type=Path, help="Override the installed BazaarCoach PowerShell runtime")
-    parser.add_argument("--quick", action="store_true", help="Use four layouts and two validation samples")
+    parser.add_argument("--quick", action="store_true", help="Use eight layouts and two validation samples")
     args = parser.parse_args()
     game = args.game.resolve()
     card_stats._ARCHIVE = game / "TheBazaar_Data/StreamingAssets/GameData.db.zip"
@@ -123,14 +160,18 @@ def main():
     fixtures = {mode: board(game, mode, "0" * 32) for mode in ("pve", "formation")}
     phases = dict(initial=dict(simulation.DEFAULTS), refine=dict(limit=64, samples=64, seed=75613))
     if args.quick:
+        # On these fixtures the first pure move follows the stash candidates
+        # at position seven. Exercise both paths, including the PvE telemetry.
         for options in phases.values():
-            options.update(limit=4, samples=2)
-    before = run((args.after if args.repeat else args.before).resolve(), fixtures, phases)
-    after = run(args.after.resolve(), fixtures, phases)
-    compare(before, after, "traces")
+            options.update(limit=8, samples=2)
+    before, shared = run((args.after if args.repeat else args.before).resolve(), fixtures, phases,
+                         allow_legacy=not args.repeat)
+    after, _ = run(args.after.resolve(), fixtures, phases)
+    compare(before, after, "traces", shared)
     total = sum(check(name, trace) for name, trace in before.items())
     scope = "per fresh process" if args.repeat else "per DLL"
-    print(f"PASS: {total} fights {scope}, identical requests, ordered results and reports")
+    print(f"PASS: {total} fights {scope}, identical requests, ordered results and reports "
+          f"(shared PvE fields: {', '.join(sorted(shared)) or 'none'})")
 
 
 if __name__ == "__main__":

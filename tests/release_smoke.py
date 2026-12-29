@@ -83,7 +83,7 @@ def simulate(game, tmp, mode):
             need(info["status"] == "info" and info["mode"] == mode, info)
             if mode == "pve":
                 need(all(r["hp"] == 0 for r in info["rows"]), "Base HP leaked during loading")
-            for limit, samples in ((24, 16), (64, 16), (64, 64)):
+            for limit, samples in ((32, 16), (64, 16), (64, 64)):
                 write()
                 proc.stdin.write(f"refresh {info['key']} limit={limit}\n")
                 proc.stdin.flush()

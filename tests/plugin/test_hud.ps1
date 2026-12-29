@@ -4,6 +4,7 @@ $ErrorActionPreference = 'Stop'
 $executable = (Get-Command -Name $Python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 $src = Join-Path $PSScriptRoot '..\..\src\plugin'
 $files = @('BoardPages','BoardLayout','BoardComparison','CardThumbnails','ChartPanel','DamageChart','PveHud','ShopPanel','WindowEdges','PveView','PvePlugin','ReportPage','ReportSize','RuntimePaths','ReleaseUpdates') | ForEach-Object { Join-Path $src "$_.cs" }
+$files += Join-Path $src 'MonsterPortraits.cs'
 $files += Join-Path $PSScriptRoot 'HudStubs.cs'
 $files += Join-Path $PSScriptRoot 'HudPluginStubs.cs'
 $files += Join-Path $PSScriptRoot 'HudPreparationTests.cs'

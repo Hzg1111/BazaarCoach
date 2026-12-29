@@ -30,6 +30,43 @@ class TestAutomatic(unittest.TestCase):
                                          dict(wonMs=12000,peak=100,fraction=.25)])
         self.assertEqual(review.progress_info(aggregate,3),dict(wonMs=20050,peak=2532,maxXp=3))
 
+    def test_sample_range_includes_wins_and_zero_progress(self):
+        # All-win batches have no non-win peak. They add a full award to
+        # the observed range without resetting its lower end to zero.
+        won = dict(wonMs=9500, peak=0, fraction=0, minFraction=1)
+        lost = dict(wonMs=0, peak=350, fraction=.5, minFraction=.099)
+        self.assertEqual(review.progress_info(won, 3, 1),
+                         dict(wonMs=9500, peak=0, minXp=3, maxXp=3))
+        self.assertEqual(review.progress_info(lost, 3, 0),
+                         dict(wonMs=0, peak=350, minXp=0, maxXp=2))
+        for chunks in ([won,lost], [lost,won]):
+            merged = review.merge_progress(chunks)
+            self.assertEqual(review.progress_info(merged, 3, 1),
+                             dict(wonMs=9500, peak=350, minXp=0, maxXp=3))
+        for total in (0, None, -1):
+            self.assertEqual(review.progress_info(lost, total, 0),dict(wonMs=0,peak=350))
+
+    def test_progress_tracks_damage_at_the_time_not_final_or_opening_health(self):
+        # The largest absolute loss can be smaller as a fraction of a
+        # temporarily higher maximum. Later healing cannot undo either mark.
+        a = dict(wonMs=0, peak=1800, fraction=1800/5000, minFraction=1800/5000)
+        b = dict(wonMs=0, peak=950, fraction=950/1000, minFraction=950/1000)
+        self.assertEqual(review.progress_info(review.merge_progress([a,b]),4,0),
+                         dict(wonMs=0,peak=1800,minXp=1,maxXp=4))
+        for hp,expected in [(0,0),(.1,1),(.5,2),(.9,3)]:
+            packet=review.progress_info(dict(a, fraction=hp, minFraction=hp),3,0)
+            self.assertEqual((packet["minXp"],packet["maxXp"]),(expected,expected))
+
+    def test_missing_or_invalid_progress_is_not_a_floor(self):
+        full = dict(wonMs=0, peak=200, fraction=.5, minFraction=.1)
+        for value in (None, -1, 1.1, float("nan"), "0", False):
+            incomplete = review.merge_progress([full, dict(full,minFraction=value)])
+            merged = review.merge_progress([incomplete,full])
+            self.assertNotIn("minXp",review.progress_info(merged,3,0))
+        self.assertNotIn("minXp",review.progress_info(dict(full,minFraction=.9),3,0))
+        self.assertIsNone(review.progress_info({},3))
+        self.assertEqual(review.progress_info(dict(wonMs=0,peak=200),3,0),dict(wonMs=0,peak=200))
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)

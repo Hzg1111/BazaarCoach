@@ -11,7 +11,7 @@ import placement_effects
 import placements
 
 
-DEPTHS = (24, 64, 128, 256, 512)
+DEPTHS = (24, 32, 64, 128, 256, 512)
 WEAPON = {"$type": "TCardConditionalTag", "Tags": ["Weapon"], "Operator": "Any"}
 
 

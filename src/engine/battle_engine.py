@@ -75,7 +75,7 @@ def player_side(state, warnings):
         kind = c["type"]
         if kind not in ("Skill", "Item", "SocketEffect"):
             continue
-        if kind == "Item" and c.get("section") not in ("Hand", "Stash"):
+        if kind == "Item" and c.get("section") not in ("Hand", "Stash") and c["id"] not in added:
             continue
         slot = re.fullmatch(r"Socket_([0-9])", str(c.get("socket")))
         if kind == "SocketEffect" and not slot:
@@ -167,6 +167,8 @@ def _counter_gaps(packet):
             affected = []
             for i, board in enumerate(layouts):
                 stored = card["type"] == "Item" and card["id"] not in board
+                if stored and card.get("purchased"):
+                    continue  # A shop trial is absent from the real fitting board.
                 if zone != ("HandOnly" if stored else "StashOnly"):
                     affected.append(i)
             # The solver infers permanent modifiers from the original display.
@@ -182,7 +184,8 @@ def request(state, layouts, enemies, warnings):
     if state.get("source")=="coach_snapshot" or state.get("_purchase"):
         inv = Inventory(state)
         if (not layouts or dict(layouts[0])!=dict(inv.original) or
-                any(not inv.legal(b.items() if isinstance(b,dict) else b) for b in layouts)):
+                any(not inv.legal(b.items() if isinstance(b,dict) else b) for b in layouts) or
+                inv.trials and any(not inv.trials <= dict(b).keys() for b in layouts[1:])):
             raise ValueError("站位与当前物品、格位或仓库容量不符")
     player = player_side(state, warnings)
     templates = {}
@@ -238,7 +241,7 @@ class Calibration:
         player = packet["player"]
         fitted = self.fit
         player["hp"] = fitted["hp"]
-        # Keep the hypothetical cart's gold and purchase counters.
+        # The trial keeps the live wallet and its own weapon count.
         for name in ("Income","HealthRegen"):
             if name in fitted["attrs"]:
                 player["attrs"][name] = fitted["attrs"][name]

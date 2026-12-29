@@ -16,15 +16,15 @@ BazaarCoach is an unofficial plugin for **The Bazaar**. Press <kbd>F9</kbd> to s
 
 | Report | What it compares |
 | --- | --- |
-| [PvE encounters](docs/usage.md#野怪对战示例) | Win rates and average time to win for the current and proposed layouts, plus damage and XP progress in losses. |
+| [PvE encounters](docs/usage.md#野怪对战示例) | Compare win rates, average time to win and the XP range across trials. See how much health the monster lost in your best unsuccessful attempt. |
 | [Item positioning](docs/usage.md#站位优化示例) | Cumulative damage and time to reach a target HP threshold with the original board, a rearrangement or a stash swap. |
-| [Shop purchases](docs/usage.md#比较商店方案) | The cost and damage output of buying nothing, one item or a pair while keeping a gold reserve. |
+| [Shop comparisons](docs/usage.md#比较商店方案) | See how one or two shop items change your best build, even with an empty wallet or a full stash. |
 
 <details>
 <summary>Trials, search depth and repeat checks</summary>
 
 - Each finalist gets 16 initial trials. Undefeated PvE options get 256 independent follow-up trials, starting with the third option when it qualifies. The report drops a recommended change if it wins no more fights than the current board.
-- The bottom-left control limits the search to 24, 64, 128, 256 or 512 layouts. The highest setting checks all single swaps and insertions on the board. 单步微调 shows how many of these moves entered screening.
+- The bottom-left control limits the search to 32, 64, 128, 256 or 512 layouts. The highest setting checks all single swaps and insertions on the board.
 - Select a row marked 荐 to see the proposed layout. Slots start at 0 on the left. Hover over an item for its tier, position and opening stats.
 - 调整前战报 marks an earlier board. Once the items settle, select 重新模拟 to refresh. Use 伤害图 to open the graph, − / + to change target HP and 显示全部 to compare all three curves.
 

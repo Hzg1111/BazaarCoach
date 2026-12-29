@@ -14,7 +14,7 @@ internal sealed class ReleaseUpdates
     private readonly RuntimePaths paths;
     private readonly Action<bool> savePreference;
     private readonly Action<string> savePending;
-    private string message = "检查 BazaarCoach 正式版更新。";
+    private string message = "";
     private string version, sha;
     private bool notify, busy, queued, retry, dirty = true;
     private float checkAt;

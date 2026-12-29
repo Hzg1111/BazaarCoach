@@ -77,8 +77,32 @@ internal sealed class ReportPage
         {
             var card = Find(cards, (string)old["id"]);
             if (card == null || !JToken.DeepEquals(old["template"], card["template"]) ||
-                !JToken.DeepEquals(old["type"], card["type"])) return false;
+                !JToken.DeepEquals(old["type"], card["type"]) ||
+                ((string)old["type"]=="CombatEncounter" && !JToken.DeepEquals(old["tier"],card["tier"])))
+                return false;
         }
         return true;
+    }
+
+    // Bridge rows use the original one-based SelectionSet index. They can be
+    // sparse and are usually transmitted in 3,1,2 order. Never identify a
+    // choice by its translated name, combat preset, or shared illustration.
+    internal void BindPortraits(PveView view)
+    {
+        if(view.IsFormation || !view.IsPage) return;
+        foreach(var row in view.Rows)
+        {
+            if(row==null) continue;
+            row.EncounterTemplate=row.EncounterTier=null;
+            if(row.Number<1 || row.Number>choices.Length) continue;
+            var choice=choices[row.Number-1];
+            System.Guid id;
+            if((string)choice["type"]=="CombatEncounter" &&
+               System.Guid.TryParseExact((string)choice["template"],"D",out id) && id!=System.Guid.Empty)
+            {
+                row.EncounterTemplate=id.ToString("D");
+                row.EncounterTier=(string)choice["tier"];
+            }
+        }
     }
 }

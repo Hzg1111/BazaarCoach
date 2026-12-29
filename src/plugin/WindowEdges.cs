@@ -20,11 +20,17 @@ internal sealed partial class PveHud
             edge.raycastTarget=true;
             edge.Click=delegate{};
             edge.Hover=Gold;
+            edge.Inspect=ShowSizeHint;
             edge.Drag=d=>Stretch(dx,dy,d);
             edge.Release=FinishStretch;
             edge.DoubleClick=ResetFrame;
         }
         tierOverlay.transform.SetAsLastSibling();
+    }
+
+    private void ShowSizeHint(bool show)
+    {
+        sizeHint.gameObject.SetActive(show);
     }
 
     private void PlaceEdges()
@@ -71,9 +77,13 @@ internal sealed partial class PveHud
     }
     private void ResetFrame()
     {
-        wide=moved=pinnedRight=stretching=false;
+        wide=moved=pinnedRight=stretching=verticalChart=false;
         desiredHeight=922;
-        SetPercent(ReportSize.Default);
+        if(percent!=ReportSize.Default)
+        {
+            percent=ReportSize.Default;
+            savePercent?.Invoke(percent);
+        }
         if(lastView!=null) Paint(lastView);
         Place();
         saveFrame?.Invoke("");
@@ -93,6 +103,9 @@ internal sealed partial class PveHud
         pinnedRight=false;
         var d=delta/canvas.scaleFactor;
         bool shop=ShopVisible && !updatePage.activeSelf;
+        bool wasWide=wide;
+        bool compact=desiredHeight<600;
+        int oldPercent=percent;
         if(shop && dy!=0) desiredHeight=Math.Max(420,Math.Min(1040,desiredHeight+dy*d.y/window.localScale.x));
         if(dx!=0 || !shop)
         {
@@ -100,10 +113,15 @@ internal sealed partial class PveHud
             desiredWidth=Math.Max(W*.70f,Math.Min((shop?2:1)*W*1.30f,desiredWidth));
             if(shop) wide=desiredWidth>=W*1.37f;
             percent=ReportSize.Normalize(Mathf.RoundToInt(100*desiredWidth/(shop && wide?2*W:W)));
-            UpdateSizeLabel();
         }
-        if(shop) Paint(lastView);
+        // Avoid re-parsing the two shop layouts and curves on every pixel of
+        // a drag. Only column, chart and pagination changes need a repaint.
+        bool layout=shop && (wasWide!=wide || compact!=(desiredHeight<600) ||
+                            perPage!=RowsPerPage(Mathf.RoundToInt(shopResult.sizeDelta.y)));
+        if(!layout && oldPercent==percent) return;
+        if(layout) Paint(lastView);
         else Place();
+        if(dx>=0 && dy<=0) return;
         if(dx<0) position.x+=w-window.sizeDelta.x*window.localScale.x;
         if(dy>0) position.y+=window.sizeDelta.y*window.localScale.x-h;
         Place();

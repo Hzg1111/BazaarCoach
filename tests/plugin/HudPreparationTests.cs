@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Threading;
+using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
 using UnityEngine;
 using UnityEngine.UI;
@@ -68,6 +69,9 @@ public static class HudPreparationTests
         button.Click();
         Check(installs==1 && !button.raycastTarget,"Duplicate install");
         hud.ShowUpdates("","检查更新",false,false,false,false);
+        Check(!Field<Text>(hud,"updateStatus").gameObject.activeInHierarchy &&
+              Field<RectTransform>(hud,"window").sizeDelta.y<180,
+              "Idle updater reserved a blank progress area");
         button.Click();
         Field<CoachFace>(hud,"notification").Click();
         Check(checks==1 && toggles==1 && !dot.activeSelf,"Update controls not routed");
@@ -201,6 +205,9 @@ public static class HudPreparationTests
         view.Receive(report);
         hud.Open(view);
         Check(Field<Text>(hud,"advice").text.Contains("五档平均快 0.42 秒"),"Missing multi-HP gain");
+        Check(!Field<CoachFace>(hud,"graphFrame").gameObject.activeInHierarchy &&
+              Field<Text>(hud,"graphButton").text=="伤害图","Chart needs a compact, discoverable default");
+        Field<CoachFace>(hud,"graphToggle").Click();
         int count=GameObject.Total;
         var add=Field<CoachFace>(hud,"targetPlus");
         var sub=Field<CoachFace>(hud,"targetMinus");
@@ -320,7 +327,7 @@ public static class HudPreparationTests
         var sold=(JObject)original.DeepClone();
         ((JArray)sold["cards"]).RemoveAt(2);
         var report=JObject.Parse(@"{'status':'ready','key':'shop','reportId':1,'mode':'formation',
-            'samples':64,'limit':24,'rows':[{'index':1,'name':'原位','board':'3·A','damage':40},
+            'samples':64,'limit':32,'rows':[{'index':1,'name':'原位','board':'3·A','damage':40},
             {'index':3,'name':'仓库换阵','recommended':true,'moves':'下 A → 上 B','board':'3·B','damage':80}]}");
         float before=Time.unscaledTime;
         try
@@ -342,9 +349,9 @@ public static class HudPreparationTests
                   third.verticalOverflow==VerticalWrapMode.Overflow,
                   "Formation row title can wrap or be clipped");
             Check(view.ReportId==1 && view.CanFold && third.text.Contains("荐") &&
-                  (advisory.text+VisibleBoard(hud)).Contains("优化后站位") &&
-                  VisibleBoard(hud).Contains("3·B") && !VisibleBoard(hud).Contains("下 A → 上 B"),
-                  "Legacy report did not show just the final placement with an optimization label");
+                  !Field<RectTransform>(hud,"comparison").gameObject.activeInHierarchy &&
+                  VisibleBoard(hud)=="3·B" && !Field<CoachFace>(hud,"details").gameObject.activeInHierarchy,
+                  "Legacy report needs the final placement once, without an empty details button");
             call("Toggle");
             int captures=CoachSnapshot.Captures;
             CoachSnapshot.Frame=sold;
@@ -437,10 +444,11 @@ public static class HudPreparationTests
         int count=GameObject.Total;
         var graph=Field<DamageChart>(hud,"graph");
         var ticks=Field<Text[]>(hud,"graphTicks");
+        Field<CoachFace>(hud,"graphToggle").Click();
         var values=Field<Text[]>(hud,"graphValues");
         var time=Field<Text>(hud,"graphTime");
         Check(graph.End==28 && graph.Cursor==28 && time.text=="7 秒" &&
-              ticks[graph.Intervals].text=="7s","Fast timeline");
+              ticks[graph.Intervals].text=="7秒","Fast timeline");
         CheckChartScale(graph,ticks);
         var delta=Field<Text>(hud,"graphDelta");
         Check(delta.text.Contains("慢 0.19"),"Incorrect time delta: "+delta.text);
@@ -479,7 +487,7 @@ public static class HudPreparationTests
         view.Receive(report); hud.Paint(view);
         Check(graph.End==29 && graph.Clipped && graph.Ceiling<=14000 && graph.Cursor==29,
               "Mean kill or outlier bound lost");
-        Check(ticks[graph.Intervals].text=="7.25s","Fractional end was rounded");
+        Check(ticks[graph.Intervals].text=="7.25秒","Fractional end was rounded");
         CheckChartScale(graph,ticks);
         // Hidden curves must not enlarge the viewport or lose their samples.
         long[] saved=view.Rows[1].Curve;
@@ -557,8 +565,12 @@ public static class HudPreparationTests
             Check(calls==3 && pics[2].texture is RenderTexture copy && copy.Source==t2 &&
                   pics[5].texture==pics[2].texture && pics[0].texture==null &&
                   !text[2].gameObject.activeSelf && text[7].gameObject.activeSelf,"Async thumbnail identity or fallback");
-            Check(!pics[2].raycastTarget && Field<CoachFace[]>(hud,"badgePlates")[2].gameObject.activeInHierarchy,
-                  "Missing enchantment or art intercepts hover");
+            var enchanted=Field<CoachFace[]>(hud,"tiles")[2];
+            enchanted.OnPointerEnter(null);
+            Check(!pics[2].raycastTarget && Field<Text>(hud,"moveHint").text.Contains("烈焰") &&
+                  Field<Text>(hud,"moveHint").text.Contains("2–3"),"Missing enchantment or art intercepts hover");
+            enchanted.OnPointerExit(null);
+            Check(!Field<CoachFace>(hud,"cardTip").gameObject.activeInHierarchy,"Tooltip persisted");
             Check(pics[2].rectTransform.sizeDelta.x==pics[2].rectTransform.sizeDelta.y &&
                   pics[2].uvRect.xMin==.25f && pics[2].uvRect.width==.5f,"Stretched image");
             hud.Hide();
@@ -584,7 +596,6 @@ public static class HudPreparationTests
             hud.Open(view);
             for(int pass=0;pass<4;pass++) hud.RefreshPictures();
             var images=Field<RawImage[]>(hud,"pictures");
-            var slots=Field<Text[]>(hud,"sockets");
             var tiles=Field<CoachFace[]>(hud,"tiles");
             var layout=Field<RectTransform>(hud,"comparison");
             int span=0;
@@ -593,7 +604,6 @@ public static class HudPreparationTests
                 ++span;
                 var frame=tiles[slot].rectTransform;
                 var image=images[slot].rectTransform;
-                var socket=slots[slot].rectTransform;
                 Check(frame.sizeDelta.x*2==frame.sizeDelta.y*span &&
                       frame.sizeDelta.y==tiles[0].rectTransform.sizeDelta.y,
                       "Card frames must span one, two or three units and stand two units tall");
@@ -605,8 +615,9 @@ public static class HudPreparationTests
                 // Rounding 3:2 to a 320×213 GPU target can lose a fraction of one texel.
                 Check(images[slot].uvRect.width>=.997f && images[slot].uvRect.height>=.997f,
                       "Unnecessary crop on art matching card geometry");
-                Check(frame.anchoredPosition.x>=socket.anchoredPosition.x &&
-                      frame.anchoredPosition.x+frame.sizeDelta.x<=socket.anchoredPosition.x+span*socket.sizeDelta.x &&
+                Check(frame.anchoredPosition.x>=4+34*slot &&
+                      frame.anchoredPosition.x+frame.sizeDelta.x<=4+34*(slot+span) &&
+                      frame.anchoredPosition.x+frame.sizeDelta.x/2==4+34*(slot+span*.5f) &&
                       frame.sizeDelta.y-frame.anchoredPosition.y<layout.sizeDelta.y,
                       "Card intrudes into the adjacent socket or damage chart");
             }
@@ -662,16 +673,25 @@ public static class HudPreparationTests
         view.Receive(report); hud.Open(view);
         var tiles=Field<CoachFace[]>(hud,"tiles");
         var captions=Field<Text[]>(hud,"captions");
-        var sockets=Field<Text[]>(hud,"sockets");
         var hint=Field<Text>(hud,"moveHint");
         var shown=Field<RectTransform>(hud,"comparison").gameObject;
-        var title=Field<Text>(hud,"layoutTitle");
-        Check(tiles.Length==10 && captions.Length==10 && sockets.Length==10,
+        var popup=Field<CoachFace>(hud,"cardTip");
+        var outcome=Field<Text[]>(hud,"recommended")[1];
+        Check(tiles.Length==10 && captions.Length==10 && shown.transform.sizeDelta.y==74 &&
+              shown.transform.children.Count==11 && !popup.gameObject.activeSelf,
               "Expected a single ten-slot board");
         Check(Field<Text[]>(hud,"names")[1].text=="仅换位 · 荐","Missing recommended position label");
-        Check(view.Selected==1 && title.gameObject.activeInHierarchy && title.text=="优化后站位" &&
-              !hint.text.Contains("互换") && !hint.text.Contains("→") && !hint.text.Contains("↔"),
-              "The recommended board needs an explicit title without movement instructions");
+        var normal=tiles[3].Edge.Hex;
+        var neighbour=tiles[5].Edge.Hex;
+        tiles[3].OnPointerEnter(null);
+        Check(tiles[3].Edge.Hex!=normal && tiles[5].Edge.Hex==neighbour &&
+              popup.gameObject.activeInHierarchy && !popup.raycastTarget && !hint.raycastTarget &&
+              hint.text.Contains("武士刀") && hint.text.Contains("3–4"),"Hover lost a socket or highlighted the next card");
+        tiles[3].OnPointerExit(null);
+        Check(tiles[3].Edge.Hex==normal && !popup.gameObject.activeInHierarchy,
+              "Wide card hover persisted");
+        Check(view.Selected==1 && shown.activeInHierarchy && outcome.fontStyle==FontStyle.Bold &&
+              hint.text=="" && VisibleBoard(hud)=="","An idle board repeated its title, slots, or move list");
         Check(!tiles[0].gameObject.activeSelf && !tiles[8].gameObject.activeSelf &&
               !tiles[4].gameObject.activeSelf && !tiles[6].gameObject.activeSelf &&
               tiles[3].rectTransform.sizeDelta.x>tiles[2].rectTransform.sizeDelta.x*1.8f &&
@@ -681,22 +701,23 @@ public static class HudPreparationTests
         // final sockets, including both ends of the swap.
         Check(captions[2].gameObject.activeInHierarchy && captions[2].text.Replace("\n","")=="斧头" &&
               captions[7].gameObject.activeInHierarchy && captions[7].text.Replace("\n","")=="食人鱼" &&
-              sockets[2].text=="2" && sockets[7].text=="7", "Final placement fallback missing or reversed");
+              tiles[2].rectTransform.anchoredPosition.x==73 && tiles[7].rectTransform.anchoredPosition.x==243,
+              "Final placement fallback missing or reversed");
         string defaultHint=hint.text;
         tiles[7].OnPointerEnter(null);
         Check(hint.text.Contains("食人鱼") && hint.text.Contains("7") && !hint.text.Contains("→"),
               "Hover must identify the final card and its destination only");
         tiles[7].OnPointerExit(null);
         Check(hint.text==defaultHint,"Lost default hint");
-        Field<CoachFace>(hud,"details").Click();
-        Check(VisibleBoard(hud).Contains("钢琴") && !VisibleBoard(hud).Contains("→"),
-              "Details must show the final board without a move list");
-        Field<CoachFace>(hud,"details").Click();
+        tiles[5].OnPointerEnter(null);
+        Check(!Field<CoachFace>(hud,"details").gameObject.activeInHierarchy && hint.text.Contains("钢琴") &&
+              hint.text.Contains("5–6") && !hint.text.Contains("→"),"Final choices must be inspectable without a text copy");
         view.DraftHp=2500; hud.Paint(view);
-        Check(title.text=="预览站位","Draft threshold presented as a fresh recommendation");
+        Check(!Field<Text[]>(hud,"names")[1].text.Contains("荐") && outcome.fontStyle==FontStyle.Normal &&
+              !popup.gameObject.activeSelf,"Draft threshold presented as a fresh recommendation");
         view.DraftHp=0;
         view.Selected=2; hud.Paint(view);
-        Check(title.text=="对照站位" && !hint.text.Contains("金食人鱼") &&
+        Check(!Field<Text[]>(hud,"names")[2].text.Contains("荐") && !hint.text.Contains("金食人鱼") &&
               !tiles[2].raycastTarget && tiles[5].raycastTarget &&
               captions[5].text.Replace("\n","")=="铜食人鱼",
               "Comparison must contain the incoming copy only");
@@ -704,11 +725,11 @@ public static class HudPreparationTests
         Check(hint.text.Contains("铜") && hint.text.Contains("食人鱼") && hint.text.Contains("5") &&
               !hint.text.Contains("→"),"Stash item needs the correct copy and final socket");
         view.Selected=0; hud.Paint(view);
-        Check(title.text=="当前站位" && !tiles[5].raycastTarget && tiles[2].raycastTarget &&
+        Check(!view.Current.Layout.Changed && !tiles[5].raycastTarget && tiles[2].raycastTarget &&
               !hint.text.Contains("铜食人鱼"),"Unchanged row retained previous result");
         view.Selected=1;
         report["stale"]=true; view.Receive(report); hud.Paint(view);
-        Check(shown.activeInHierarchy && title.text=="调整前战报" &&
+        Check(shown.activeInHierarchy && outcome.fontStyle==FontStyle.Normal && !Field<Text>(hud,"hint").gameObject.activeSelf &&
               captions[7].text.Replace("\n","")=="食人鱼" &&
               Field<Text>(hud,"advice").text.StartsWith("调整前战报"),
               "A partial move hid the measured plan or presented it as current");
@@ -718,22 +739,28 @@ public static class HudPreparationTests
         view.Receive(report); hud.Paint(view);
         Check(view.Current.Layout==null && !shown.activeInHierarchy && VisibleBoard(hud).Contains("钢琴") &&
               !VisibleBoard(hud).Contains("→") &&
-              (Field<Text>(hud,"advice").text+VisibleBoard(hud)).Contains("优化后站位"),
+              Field<Text[]>(hud,"names")[1].text.Contains("荐") && VisibleBoard(hud)==(string)row["board"],
               "Overlapping board did not fall back to text");
         row["layout"][0]["to"]=7;
         report["mode"]="pve"; report["key"]="pve";
         row["best"]=93; row["win"]=68;
         view.Receive(report); view.Selected=1; hud.Paint(view);
-        Check(shown.activeInHierarchy && title.text=="优化后站位","Monster plan missing");
+        Check(shown.activeInHierarchy && outcome.fontStyle==FontStyle.Bold && outcome.text=="93%","Monster plan missing");
+        row["verifyTotal"]=256;
+        view.Receive(report); hud.Paint(view);
+        Check(outcome.fontStyle==FontStyle.Normal && Field<Text>(hud,"actionLabel").text.Contains("验证") &&
+              !Field<CoachFace>(hud,"action").raycastTarget,
+              "Pending verification presented as a confirmed recommendation");
+        ((JObject)row).Remove("verifyTotal");
         row["best"]=68; view.Receive(report); hud.Paint(view);
         Check(!shown.activeInHierarchy && GameObject.Total==total,"PvE tie gave advice or allocated controls");
         row["audit"]=JObject.Parse(@"{'wins':245,'samples':256,'draws':0,'losses':11}");
         view.Receive(report); hud.Paint(view);
-        Check(shown.activeInHierarchy && title.text=="对照站位" && !view.Current.Better,
+        Check(shown.activeInHierarchy && outcome.fontStyle==FontStyle.Normal && !view.Current.Better,
               "Unpaired evidence must stay a comparison even when the initial row tied");
         row["originalAudit"]=JObject.Parse(@"{'wins':220,'samples':256,'draws':0,'losses':36}");
         view.Receive(report); hud.Paint(view);
-        Check(view.Current.Better && title.text=="优化后站位" && GameObject.Total==total,
+        Check(view.Current.Better && outcome.fontStyle==FontStyle.Bold && outcome.text==view.Current.Rate(true) && GameObject.Total==total,
               "Paired evidence must supersede an initial tie without rebuilding controls");
         hud.Dispose();
     }
@@ -741,30 +768,56 @@ public static class HudPreparationTests
     public static string ReviewTitles(string reports)
     {
         var observations = new JArray();
-        var title = typeof(PveHud).GetMethod("LayoutTitle", BindingFlags.Static | BindingFlags.NonPublic);
+        var hud=Create();
+        while(!hud.Prepared) Step(hud);
         foreach (JObject report in JArray.Parse(reports))
         {
             var view = new PveView();
             view.Receive(report);
             var row = view.Current;
             Check(row != null && row.Audited && view.Status == "ready", "Missing audited row");
+            hud.Open(view);
+            var plan=Field<Text[]>(hud,"recommended")[view.Selected];
+            var original=Field<Text[]>(hud,"current")[view.Selected];
+            Check(original.text==row.Rate(false) && (row.HasPlan?plan.text==row.Rate(true):plan.text=="—"),
+                  "Rendered rates do not match the audited row");
             observations.Add(JObject.FromObject(new {
-                optimized = (string)title.Invoke(null,new object[] {view}) == "优化后站位",
+                optimized = plan.gameObject.activeInHierarchy && plan.fontStyle==FontStyle.Bold,
                 rate = row.ShownRate(row.Better), samples = row.AuditTotal
             }));
         }
+        hud.Dispose();
         return observations.ToString(Newtonsoft.Json.Formatting.None);
     }
 
     private static void CheckVerification()
     {
-        var partial=JObject.Parse(@"{'wonMs':16100,'peak':2532,'maxXp':3}");
-        string mixed=PveView.Row.BattleLine(partial,2,16,3);
-        Check(mixed.Contains("8.05 秒击杀") && mixed.Contains("2532 血") && mixed.Contains("3/3 格"),
+        var partial=JObject.Parse(@"{'wonMs':16100,'peak':2532,'minXp':1,'maxXp':3}");
+        var mixed=PveView.Row.BattleLine(partial,2,16,3);
+        Check(mixed.Time=="8.05 秒" && mixed.Peak=="未胜最多打掉 2532 血" && mixed.Experience=="经验 1–3 格",
               "Win time must exclude losses and show failed-trial XP");
-        Check(!PveView.Row.BattleLine(partial,2,2,3).Contains("2532") &&
-              PveView.Row.BattleLine(partial,0,16,3).Contains("未击杀") &&
-              !PveView.Row.BattleLine(partial,0,16,3).Contains("秒"), "Misleading times or losing progress");
+        var won=PveView.Row.BattleLine(partial,2,2,3);
+        var lost=PveView.Row.BattleLine(partial,0,16,3);
+        Check(won.Peak==null && won.Experience=="经验 3 格" && lost.Time=="未击杀" &&
+              lost.Peak=="最多打掉 2532 血" && lost.Experience==mixed.Experience &&
+              !PveView.Row.BattleLine(partial,17,16,3).Visible,"Misleading times or losing progress");
+        var losses=JObject.Parse(@"{'wonMs':0,'peak':310,'minXp':0,'maxXp':2}");
+        Check(PveView.Row.BattleLine(losses,0,16,4).Experience=="经验 0–2 格",
+              "Zero XP is an observed outcome, not missing telemetry");
+        losses["maxXp"]=0;
+        Check(PveView.Row.BattleLine(losses,0,16,4).Experience=="经验 0 格" &&
+              PveView.Row.BattleLine(losses,0,16,0).Experience==null &&
+              PveView.Row.BattleLine(losses,0,16,-1).Experience==null,"Zero range or no reward");
+        losses.Remove("minXp");
+        losses["maxXp"]=2;
+        Check(PveView.Row.BattleLine(losses,0,16,4).Experience=="经验最高 2 格",
+              "Legacy maximum shown as a minimum");
+        losses["minXp"]=3;
+        Check(PveView.Row.BattleLine(losses,0,16,4).Experience=="经验最高 2 格",
+              "Reversed range shown");
+        losses.Remove("maxXp");
+        Check(PveView.Row.BattleLine(losses,0,16,4).Experience==null,
+              "Incomplete progress manufactured a reward");
         var hud=Create();
         while(!hud.Prepared) Step(hud);
         var view=new PveView();
@@ -774,14 +827,17 @@ public static class HudPreparationTests
         view.Receive(packet); hud.Open(view);
         var label=Field<Text>(hud,"actionLabel");
         var detail=Field<Text>(hud,"advice");
-        Check(view.CanReview && label.text=="验证此阵" && detail.text.Contains("原位 3/16") &&
-              detail.text.Contains("图中方案 16/16"), "Displayed win rate belongs to the wrong board");
+        var more=Field<CoachFace>(hud,"details");
+        more.Click();
+        Check(view.CanReview && label.text=="验证此阵" && VisibleBoard(hud).Contains("原位 3/16") &&
+              VisibleBoard(hud).Contains("图中方案 16/16"), "Displayed win rate belongs to the wrong board");
+        more.Click();
         var pending=(JObject)packet["rows"][1];
         pending["verifying"]=64;
         pending["verifyTotal"]=256;
         view.Receive(packet); hud.Paint(view);
         Check(!view.Busy && view.Checking && !Field<CoachFace>(hud,"action").raycastTarget &&
-              view.Current.Rate(true)=="16/16" && view.SampleLabel.Contains("64/256"),
+              view.Current.Rate(true)=="16/16" && label.text.Contains("64/256"),
               "Initial 16/16 must be readable while a second sample is pending");
         pending.Remove("verifying"); pending.Remove("verifyTotal");
         view.Receive(packet);
@@ -792,9 +848,11 @@ public static class HudPreparationTests
         selected["review"]="seek";
         selected["audit"]=JObject.Parse(@"{'wins':254,'samples':256,'draws':1,'losses':1}");
         view.Receive(packet); hud.Paint(view);
+        more.Click();
         Check(view.Selected==2 && !view.CanFold && label.text=="找全胜阵容" &&
-              detail.text.Contains("1 负 1 平") && view.Current.Rate(true)=="99.2%" &&
+              VisibleBoard(hud).Contains("1 负 1 平") && view.Current.Rate(true)=="99.2%" &&
               view.Current.Rate(false)=="18.8%", "A missed trial was hidden or changed the original result");
+        more.Click();
         packet["stale"]=true; view.Receive(packet); hud.Paint(view);
         Check(!view.CanReview && label.text=="重新模拟" && detail.text.Contains("当前站位未测") &&
               Field<Text>(hud,"rightHeading").text=="旧方案", "Moved board still claimed a verified win rate");
@@ -816,7 +874,7 @@ public static class HudPreparationTests
         int count=GameObject.Total;
         var view=new PveView();
         var report=JObject.Parse(@"{'status':'ready','key':'a','mode':'formation','samples':64,
-            'limit':24,'tested':17,'rosters':12,'targetHp':1700,'rows':[
+            'limit':32,'tested':17,'rosters':12,'targetHp':1700,'rows':[
             {'index':1,'name':'原位','kills':64,'recommended':true,'board':'A B','damage':2000}]}");
         view.Receive(report);
         hud.Open(view);
@@ -825,7 +883,9 @@ public static class HudPreparationTests
         var options=Field<CoachFace[]>(hud,"tierOptions");
         var hint=Field<Text>(hud,"hint");
         var label=Field<Text>(hud,"actionLabel");
-        Check(view.CanFold && hint.text.Contains("12阵容") && hint.text.Contains("17站位"),
+        Check(view.CanFold && !hint.gameObject.activeInHierarchy && view.Rosters==12 && view.Tested==17 &&
+              !Field<CoachFace>(hud,"details").gameObject.activeInHierarchy && VisibleBoard(hud)=="A B" &&
+              Field<Text>(hud,"tierLabel").text.Contains("32"),
               "Confused the real number of combinations with the requested budget");
         for(int i=options.Length-1;i>=0;i--)
         {
@@ -843,13 +903,262 @@ public static class HudPreparationTests
         report["mode"]="pve"; report["key"]="b";
         view.Receive(report); hud.Paint(view);
         button.Click(); options[2].Click();
-        Check(saved==128 && !view.CanFold,"PvE tier switch lost");
+        Check(saved==128 && !view.CanFold && Field<Text>(hud,"advice").gameObject.activeInHierarchy &&
+              Field<Text>(hud,"advice").text.Contains("32 档"),"PvE tier switch lost the reported budget");
         report["status"]="running";
         view.Receive(report); hud.Paint(view);
         button.Click();
         Check(!button.raycastTarget && !overlay.gameObject.activeSelf && GameObject.Total==count,
               "Busy report switched tiers or rebuilt controls");
         hud.Dispose();
+    }
+    private static void CheckWindow()
+    {
+        int oldWidth=Screen.width,oldHeight=Screen.height;
+        int closed=0,requested=0,saved=130;
+        string frame=null;
+        var hud=new PveHud(()=>closed++,()=>requested++,i=>requested++,"F9",130,i=>saved=i);
+        hud.RestoreFrame("8888,-8888,920,1,1",s=>frame=s);
+        hud.BindUpdates(()=>{},()=>{},()=>{});
+        try
+        {
+            while(!hud.Prepared) Step(hud);
+            int count=GameObject.Total;
+            hud.Open(new PveView());
+            var win=Field<RectTransform>(hud,"window");
+            var bar=Field<Transform>(hud,"header").gameObject.GetComponent<CoachFace>();
+            var hint=Field<Text>(hud,"sizeHint");
+            var edges=Field<CoachFace[]>(hud,"grips");
+            var tools=Field<RectTransform>(hud,"toolsBar");
+            var tab=Field<CoachFace>(hud,"updateTab");
+            CoachFace close=null;
+            foreach(var child in tools.children)
+            {
+                var face=child.gameObject.GetComponent<CoachFace>();
+                if(face==null || face==tab) continue;
+                Check(face.gameObject.name=="收起" && close==null,"Extra zoom button in the title bar");
+                close=face;
+            }
+            Check(win.sizeDelta.y<100 && !Field<CoachFace>(hud,"action").gameObject.activeInHierarchy &&
+                  !hint.gameObject.activeInHierarchy && !hint.raycastTarget && tab.raycastTarget && close!=null &&
+                  close.raycastTarget && close.rectTransform.anchoredPosition.x>=
+                    tab.rectTransform.anchoredPosition.x+tab.rectTransform.sizeDelta.x+4,
+                  "Loading controls, close, or update hit area");
+            hud.Paint(new PveView {Status="idle"});
+            Check(win.sizeDelta.y<140 && Field<Text>(hud,"emptyDesc").text.Contains("F9"),
+                  "Idle page lost the configured shortcut");
+            var v=new PveView();
+            var report=JObject.Parse(@"{'key':'long','status':'ready','mode':'pve','samples':16,'rows':[
+                {'index':1,'name':'极其漫长的中文野怪名称用于核对布局和边界','hp':100000,'wins':3,
+                 'win':18.75,'best':100,'board':'1·甲','bestWins':16,'combatXp':3,
+                 'pve':{'wonMs':160000,'peak':0,'minXp':3,'maxXp':3},
+                 'originalPve':{'wonMs':37500,'peak':98765,'minXp':1,'maxXp':3}},
+                {'index':2,'name':'乙','win':50,'wins':8}]}");
+            v.Receive(report); hud.Paint(v);
+            var rows=Field<CoachFace[]>(hud,"faces");
+            var name=Field<Text[]>(hud,"names")[0];
+            var stats=Field<Text[]>(hud,"paceLines");
+            var hp=Field<Text[]>(hud,"hp")[0];
+            Check(name.text.Contains("\n") && name.text.Replace("\n","")==v.Rows[0].Name &&
+                  hp.text=="100000" && hp.rectTransform.anchoredPosition.x>=
+                    name.rectTransform.anchoredPosition.x+name.rectTransform.sizeDelta.x &&
+                  -rows[0].rectTransform.anchoredPosition.y+rows[0].rectTransform.sizeDelta.y<=
+                    -rows[1].rectTransform.anchoredPosition.y,"Long name overlaps a number or the next row");
+            Check(stats[0].text.Contains("10 秒") && stats[1].text=="" && stats[2].text=="经验 3 格" &&
+                  stats[0].gameObject.activeInHierarchy && !Field<Text>(hud,"advice").gameObject.activeInHierarchy,
+                  "Compact selection must show only the plan metrics");
+            Field<CoachFace>(hud,"details").Click();
+            var original=Field<Text[]>(hud,"originalLines");
+            Check(original[0].gameObject.activeInHierarchy && original[0].text.Contains("原位  12.5 秒") &&
+                  original[1].text.Contains("98765") && original[2].text=="经验 1–3 格" &&
+                  stats[0].text.Contains("方案  10 秒") && stats[2].text=="经验 3 格","Lost paired results in details");
+            Field<CoachFace>(hud,"details").Click();
+            v.Selected=1; hud.Paint(v);
+            Check(!stats[0].gameObject.activeInHierarchy,"Previous monster metrics survived row selection");
+            v.Selected=0; hud.Paint(v);
+            foreach(int h in new[]{720,900,1080,1440,2160})
+            {
+                Screen.width=h*16/9; Screen.height=h; hud.Tick(1);
+                float scale=Field<Canvas>(hud,"canvas").scaleFactor;
+                var origin=win.anchoredPosition;
+                Check((origin.x+win.sizeDelta.x*win.localScale.x)*scale<=Screen.width+.01f &&
+                      (-origin.y+win.sizeDelta.y*win.localScale.y)*scale<=Screen.height+.01f &&
+                      origin.x>=0 && origin.y<=0 && scale>=.8f &&
+                      (2*368+18)*scale<=Screen.width*.5f,"Viewport fit failed at "+h);
+            }
+            var twice=new UnityEngine.EventSystems.PointerEventData{clickCount=2};
+            foreach(var control in new[]{bar,edges[7]})
+            {
+                control.OnPointerEnter(null);
+                Check(hint.gameObject.activeInHierarchy && hint.text.Contains("双击复位"),"Reset hint missing");
+                control.OnPointerClick(twice);
+                control.OnPointerExit(null);
+                Check(saved==100 && frame=="" && !hint.gameObject.activeInHierarchy && win.localScale.x==1 &&
+                      win.anchoredPosition.x==18 && win.anchoredPosition.y==-36,"Frame reset or hover exit failed");
+                edges[1].Drag(new Vector2(160,0)); edges[1].Release();
+                Check(saved>100 && !string.IsNullOrEmpty(frame),"Resize preference not persisted");
+            }
+            close.OnPointerClick(new UnityEngine.EventSystems.PointerEventData{clickCount=1});
+            Check(closed==1 && requested==0 && GameObject.Total==count,"Frame change started a request or allocated controls");
+        }
+        finally { hud.Dispose(); Screen.width=oldWidth; Screen.height=oldHeight; }
+    }
+    private static Image PortraitAt(PveHud hud,int index)
+    {
+        foreach(var t in Field<CoachFace[]>(hud,"faces")[index].transform.children)
+        {
+            var pic=t.gameObject.GetComponent<Image>();
+            if(pic!=null) return pic;
+        }
+        throw new Exception("Missing portrait slot");
+    }
+    private static RawImage FrameAt(PveHud hud,int index)
+    {
+        foreach(var t in Field<CoachFace[]>(hud,"faces")[index].transform.children)
+        {
+            var frame=t.gameObject.GetComponent<RawImage>();
+            if(frame!=null && t.gameObject.name=="事件框") return frame;
+        }
+        throw new Exception("Missing encounter frame");
+    }
+    private static void CheckMonsterPortraits()
+    {
+        var frame=JObject.Parse(@"{'run':'fixture','player':{'hero':'A'},'state':{'selection':['a','b','c']},
+          'cards':[{'id':'c','tier':'Gold','type':'CombatEncounter','template':'33333333-3333-3333-3333-333333333333'},
+                   {'id':'a','tier':'Silver','type':'CombatEncounter','template':'11111111-1111-1111-1111-111111111111'},
+                   {'id':'b','tier':'Diamond','type':'CombatEncounter','template':'22222222-2222-2222-2222-222222222222'}]}");
+        var packet=JObject.Parse(@"{'key':'pve','status':'ready','samples':16,'rows':[
+          {'index':3,'name':'金宝箱怪','hp':300,'win':50,'wins':8,'best':75,'bestWins':12,
+           'board':'0·甲','reason':'配对复测有明确改善','reasonCode':'improved',
+           'layout':[{'id':1,'name':'甲','short':'甲','width':1,'from':1,'to':0}],
+           'audit':{'samples':256,'wins':250},'originalAudit':{'samples':256,'wins':96},
+           'pve':{'wonMs':3589400,'peak':641,'maxXp':3},'originalPve':{'wonMs':1497600,'peak':648,'maxXp':3},
+           'combatXp':3},
+          {'index':1,'name':'银宝箱怪','hp':100,'win':100,'wins':16},
+          {'index':2,'name':'乙','hp':200,'win':75,'wins':12}]}");
+        var view=new PveView();
+        var hud=new PveHud(()=>{},()=>{},i=>view.Selected=i,"F9",100,_=>{});
+        var first=ReportPage.Bind(frame);
+        var shared=new Sprite{texture=new Texture(),rect=new Rect(0,0,512,512)};
+        var other=new Sprite{texture=new Texture(),rect=new Rect(0,0,256,512)};
+        int calls=0,projections=0,initial=RenderTexture.Live;
+        var expected=new[]{"Silver","Diamond","Gold"};
+        var borders=new RenderTexture[3];
+        bool mapped=true;
+        float oldTime=Time.unscaledTime;
+        Action settle=()=>{for(int i=0;i<30;i++) {Time.unscaledTime+=.2f; hud.RefreshPictures();}};
+        try
+        {
+            CardArtSource.FetchFrame=(id,i,tier)=>{
+                projections++;
+                mapped&=expected[i-1]==tier;
+                var rt=new RenderTexture(128,128,0,RenderTextureFormat.RGB565);
+                rt.Create();
+                return borders[i-1]=rt;
+            };
+            CardArtSource.FetchMonster=(id,i)=>{
+                calls++;
+                mapped&=id[0]==('0'+i);
+                return Task.FromResult(i==2?other:shared);
+            };
+            while(!hud.Prepared) Step(hud);
+            view.Receive(packet); first.BindPortraits(view);
+            Check(calls==0,"Fetched before opening an encounter");
+            hud.Open(view); settle();
+            var faces=Field<CoachFace[]>(hud,"faces");
+            var names=Field<Text[]>(hud,"names");
+            var heading=Field<Text>(hud,"nameHeading");
+            var details=Field<CoachFace>(hud,"details");
+            Check(mapped && calls==3 && projections==3 && view.Selected==2 && view.Current.Health==300 &&
+                  Field<Text[]>(hud,"recommended")[2].text=="97.7%","Wire order changed the selected plan");
+            for(int i=0;i<3;i++)
+            {
+                var picture=PortraitAt(hud,i);
+                var border=FrameAt(hud,i);
+                Check(border.gameObject.activeInHierarchy && !border.raycastTarget && border.texture==borders[i] &&
+                      border.transform.parent==picture.transform.parent && border.transform.parent.children.IndexOf(border.transform)<
+                      border.transform.parent.children.IndexOf(picture.transform),"Wrong event frame or portrait layer order");
+                Check(picture.sprite==(i==1?other:shared) && picture.preserveAspect && !picture.raycastTarget &&
+                      picture.gameObject.activeInHierarchy && !names[i].gameObject.activeSelf &&
+                      Field<Text[]>(hud,"hp")[i].text==((i+1)*100).ToString(),"Art bled into another choice");
+                faces[i].OnPointerEnter(null);
+                Check(heading.text==view.Rows[i].Name,"Shared portrait lost its own name");
+                faces[i].OnPointerExit(null);
+                Check(heading.text=="野怪","Monster hover persisted");
+                faces[i].Click(); hud.Paint(view); settle();
+                Check(view.Selected==i && view.Current.Health==(i+1)*100 &&
+                      (Field<RectTransform>(hud,"comparison").gameObject.activeInHierarchy==(i==2)),
+                      "Selecting a shared illustration switched the wrong plan");
+            }
+            Check(calls==3 && projections==3 && RenderTexture.Live==initial+3,
+                  "Row switches reloaded or shared the wrong event frames");
+            details.Click();
+            Check(VisibleBoard(hud)=="图中方案 250 胜 6 负" &&
+                  !Field<RectTransform>(hud,"navigation").gameObject.activeInHierarchy &&
+                  Field<Text[]>(hud,"originalLines")[1].text.Contains("648") &&
+                  Field<Text[]>(hud,"paceLines")[1].text.Contains("641"),"Verbose text or lost audited stats");
+            var tile=Field<CoachFace[]>(hud,"tiles")[0];
+            tile.OnPointerEnter(null);
+            var tip=Field<CoachFace>(hud,"cardTip").rectTransform;
+            var board=Field<RectTransform>(hud,"comparison");
+            float top=-board.anchoredPosition.y-tip.anchoredPosition.y;
+            foreach(string field in new[]{"originalStrip","statsStrip"})
+            {
+                var band=Field<RectTransform>(hud,field);
+                Check(top<=-band.anchoredPosition.y && top+tip.sizeDelta.y>=-band.anchoredPosition.y+band.sizeDelta.y,
+                      "A popup cut a stat row in half");
+            }
+            tile.OnPointerExit(null);
+            Check(!tip.gameObject.activeInHierarchy && Field<RectTransform>(hud,"statsStrip").gameObject.activeInHierarchy,
+                  "Hover did not restore statistics");
+
+            var late=new TaskCompletionSource<Sprite>();
+            CardArtSource.FetchMonster=(id,i)=>late.Task;
+            packet["key"]="waiting";
+            view.Receive(packet); first.BindPortraits(view); hud.Paint(view); hud.RefreshPictures();
+            Check(PortraitAt(hud,0).sprite==null && names[0].gameObject.activeInHierarchy &&
+                  RenderTexture.Live==initial && FrameAt(hud,0).texture==null,"Missing loading fallback or stale frame");
+            frame=(JObject)frame.DeepClone();
+            frame["state"]["selection"]=new JArray("b");
+            Check(!first.Matches(frame),"Reordered event retained its old identity");
+            var next=ReportPage.Bind(frame);
+            expected[0]="Diamond";
+            packet["key"]="single";
+            packet["rows"]=new JArray(new JObject{{"index",1},{"name","单选"},{"hp",200}});
+            CardArtSource.FetchMonster=(id,i)=>Task.FromResult(id.StartsWith("2") && i==1?other:null);
+            view.Receive(packet); next.BindPortraits(view); hud.Paint(view);
+            late.SetResult(shared); settle();
+            Check(mapped && PortraitAt(hud,0).sprite==other && PortraitAt(hud,1).sprite==null &&
+                  projections==4 && FrameAt(hud,0).texture==borders[0] && FrameAt(hud,1).texture==null &&
+                  !faces[2].gameObject.activeSelf && !details.gameObject.activeSelf &&
+                  !Field<bool>(hud,"expanded"),"Late image or details leaked across events");
+            borders[0].Release(); settle();
+            Check(projections==5 && RenderTexture.Live==initial+1 && borders[0].IsCreated(),
+                  "Lost projection did not recover");
+            expected[0]="Legendary";
+            frame=(JObject)frame.DeepClone();
+            frame["cards"][2]["tier"]="Legendary";
+            Check(!next.Matches(frame),"Tier change retained an obsolete event frame");
+            packet["key"]="legendary";
+            view.Receive(packet); ReportPage.Bind(frame).BindPortraits(view); hud.Paint(view); settle();
+            Check(mapped && projections==6 && FrameAt(hud,0).texture==borders[0] && RenderTexture.Live==initial+1,
+                  "Legendary single-choice frame inherited a different tier");
+            hud.Hide();
+            Check(PortraitAt(hud,0).sprite==null && other.texture!=null && RenderTexture.Live==initial,
+                  "Closed HUD retained the frame or destroyed borrowed art");
+            CardArtSource.FetchFrame=(id,i,tier)=>null;
+            hud.Open(view); settle();
+            Check(!FrameAt(hud,0).gameObject.activeSelf && PortraitAt(hud,0).sprite==other,
+                  "A missing frame suppressed a valid portrait");
+            hud.Hide();
+            int failed=0;
+            CardArtSource.FetchMonster=(id,i)=>{failed++;return Task.FromException<Sprite>(new Exception("missing"));};
+            hud.Open(view); settle(); settle();
+            Check(failed==4 && names[0].gameObject.activeInHierarchy && PortraitAt(hud,0).sprite==null,
+                  "No fallback or unlimited retries after failure");
+            Console.WriteLine("PASS: 3/1/2, shared art, selected metrics, hover, single choice, replacement and retries");
+        }
+        finally { hud.Dispose(); Time.unscaledTime=oldTime; CardArtSource.FetchMonster=null; CardArtSource.FetchFrame=null; }
     }
     private static void CheckShop()
     {
@@ -862,10 +1171,10 @@ public static class HudPreparationTests
           'day':4,'targetHp':1000,'samples':16,'limit':512,'microTested':92,'microTotal':92,
           'rows':[{'index':1,'name':'原位','samples':16,'damage':1234,'board':'0·鱼',
           'layout':[{'id':1,'short':'鱼','name':'食人鱼','width':1,'from':0,'to':0}]}],
-          'shop':{'gold':4,'samples':16,'offers':[{'name':'鲸','cost':4}],'rows':[
-          {'name':'原位','cost':0,'mean':11.2,'seconds':8,'kills':16,'damage':1120,'stable':false,
+          'shop':{'samples':16,'offers':[{'name':'鲸'}],'rows':[
+          {'name':'原位','mean':11.2,'seconds':8,'kills':16,'damage':1120,'stable':false,
            'layout':[{'id':1,'short':'鱼','name':'鱼','width':1,'from':0,'to':0}]},
-          {'name':'鲸','cost':4,'mean':10.3,'seconds':7,'kills':16,'damage':1070,'stable':true,'offers':[0],
+          {'name':'鲸','mean':10.3,'seconds':7,'kills':16,'damage':1070,'stable':true,'offers':[0],
            'layout':[{'id':1,'short':'鱼','name':'鱼','width':1,'from':0,'to':1,
             'cdBefore':4600,'cdAfter':3849,'hitBefore':185,'hitAfter':135},
            {'id':2,'short':'鲸','name':'鲸','width':1,'from':-1,'to':0,'purchased':true}]}]}}");
@@ -879,16 +1188,43 @@ public static class HudPreparationTests
         view.Limit=512; view.Receive(packet); hud.Open(view);
         var panel=Field<RectTransform>(hud,"window");
         var title=Field<Text>(hud,"title");
-        Check(title.text=="商店配阵" && panel.sizeDelta.x==368 && Field<Text>(hud,"shopSummary").text.Contains("买鲸"),"Wrong purchase");
-        Check(Field<Text[]>(hud,"badges")[0].text=="店","Missing purchased badge");
+        Check(title.text=="商店配阵" && panel.sizeDelta.x==368 && Field<Text>(hud,"shopSummary").text=="鲸",
+              "Wrong item comparison");
+        Check(Field<Text[]>(hud,"itemGains")[0].text=="快 0.90 秒" &&
+              !Field<Text[]>(hud,"reached")[1].gameObject.activeInHierarchy &&
+              Field<CoachFace[]>(hud,"stocks")[0].rectTransform.anchoredPosition.y==-46,
+              "Missing per-item gains or a gap before the store");
+        Check(!Field<CoachFace>(hud,"graphFrame").gameObject.activeInHierarchy &&
+              !Field<Text>(hud,"shopMoves").gameObject.activeInHierarchy,"Tall shop extras shown by default");
+        Field<CoachFace>(hud,"shopDetail").Click();
+        Check(Field<Text>(hud,"shopMoves").text.Contains("1000～2000 血") &&
+              Field<Text>(hud,"shopMoves").text.Contains("每档 16 场"),"Shop sample details not recoverable");
+        Field<CoachFace>(hud,"shopDetail").Click();
+        Field<CoachFace>(hud,"chartToggle").Click();
+        Check(Field<CoachFace>(hud,"graphFrame").gameObject.activeInHierarchy,"Shop chart did not open");
+        Check(Field<Text>(hud,"shopSteps").text.Contains("五档平均快 0.90 秒") &&
+              Field<Text>(hud,"graphDelta").text.Contains("1000 血 · 快 1 秒") &&
+              Field<Text[]>(hud,"graphValues")[0].text.Contains("持有") && Field<Text[]>(hud,"graphValues")[1].text.Contains("所选"),
+              "Five-level comparison mixed with the single HP line");
+        Check(Field<RectTransform>(hud,"shopResult").anchoredPosition.y>Field<RectTransform>(hud,"shopTable").anchoredPosition.y,
+              "Purchase decision is below the narrow table");
+        Field<CoachFace[]>(hud,"tiles")[0].Inspect(true);
+        Check(Field<Text>(hud,"moveHint").text.Contains("商店") && Field<Text>(hud,"moveHint").text.Contains("鲸"),
+              "Missing purchased card source");
         Field<CoachFace[]>(hud,"tiles")[1].Inspect(true);
         Check(Field<Text>(hud,"moveHint").text.Contains("4.6→3.85") &&
               Field<Text>(hud,"moveHint").text.Contains("185→135"),"Cooldown or damage change missing");
-        Field<CoachFace>(hud,"keepMore").Click();
-        Check(Field<Text>(hud,"shopSummary").text.Contains("不买"),"Reserve did not remove over-budget plan");
-        Field<CoachFace>(hud,"keepLess").Click();
+        Field<CoachFace[]>(hud,"buys")[0].Click();
+        Check(Field<Text>(hud,"shopSummary").text=="持有最优 · 原位","Wrong owned baseline");
+        Check(!Field<Text[]>(hud,"graphValues")[1].gameObject.activeSelf &&
+              !Field<DamageChart>(hud,"graph").Draws(1),"No-buy baseline compared with itself");
+        Field<CoachFace[]>(hud,"buys")[1].Click();
+        Check(Field<Text>(hud,"shopSummary").text=="鲸","Could not reselect item");
         Field<CoachFace[]>(hud,"stocks")[0].Click();
         var grip=Field<CoachFace[]>(hud,"grips")[1];
+        var curve=Field<PveView>(hud,"chartView");
+        grip.Drag(new Vector2(40,0));
+        Check(curve==Field<PveView>(hud,"chartView"),"Resizing within a column re-read the curves");
         grip.Drag(new Vector2(368,0)); grip.Release();
         Check(panel.sizeDelta.x==736 && !string.IsNullOrEmpty(saved),"Horizontal drag did not produce saved columns");
         var below=Field<CoachFace[]>(hud,"grips")[3];
@@ -897,8 +1233,85 @@ public static class HudPreparationTests
         grip.DoubleClick();
         Check(panel.sizeDelta.x==368 && saved=="","Frame was not reset");
         Field<CoachFace>(hud,"shopTab").Click();
-        Check(title.text=="站位优化" && Field<Text>(hud,"moveHint").text.Contains("92/92"),"Could not return to held report");
+        Check(title.text=="站位优化" && Field<Text>(hud,"moveHint").text=="","Could not return to held report");
+        Check(view.MicroTested==92 && view.MicroTotal==92 && VisibleBoard(hud)=="" &&
+              !Field<CoachFace>(hud,"details").gameObject.activeInHierarchy,
+              "Micro-test metadata was lost or leaked onto the held report");
         Field<CoachFace>(hud,"shopTab").Click();
+        // A held copy can have Tiny. Source the offer geometry from the bought
+        // copy in its own plan. Also exercise the second page of stock.
+        var shop=(JObject)packet["shop"];
+        var offers=(JArray)shop["offers"];
+        var plans=(JArray)shop["rows"];
+        string longName="收容所谢尔比的包裹与长名称商品";
+        for(int i=0;i<4;i++)
+        {
+            if(i>0)
+            {
+                offers.Add(offers[0].DeepClone());
+                plans.Add(plans[1].DeepClone());
+            }
+            string id="00000000-0000-0000-0000-00000000000"+(i+1);
+            offers[i]["template"]=id;
+            var plan=plans[i+1];
+            plan["offers"]=new JArray(i);
+            plan["layout"][0]["template"]=id;
+            plan["layout"][0]["to"]=4;
+            plan["layout"][1]["template"]=id;
+            plan["layout"][1]["width"]=i%3+1;
+        }
+        offers[3]["name"]=longName;
+        packet["reportId"]=13;
+        CardArtSource.Fetch=id=>System.Threading.Tasks.Task.FromResult(new Texture{width=256,height=256});
+        try
+        {
+            view.Receive(packet); hud.Paint(view);
+            for(int pass=0;pass<12;pass++) hud.RefreshPictures();
+            for(int i=0;i<3;i++)
+            {
+                var picture=Field<RawImage[]>(hud,"offerArt")[i];
+                var size=picture.rectTransform.sizeDelta;
+                Check(picture.gameObject.activeInHierarchy && !picture.raycastTarget &&
+                      Math.Abs(size.x*2-size.y*(i+1))<.001f,"Incorrect purchased card aspect");
+            }
+            Field<CoachFace>(hud,"shopMore").Click();
+            var offer=Field<CoachFace[]>(hud,"stocks")[0];
+            offer.OnPointerEnter(null);
+            var full=Field<Text>(hud,"offerName");
+            Check(full.gameObject.activeInHierarchy && !full.raycastTarget && full.text==longName &&
+                  Field<Text[]>(hud,"itemNames")[0].text.EndsWith("…"),"Missing full stock name on hover");
+            offer.OnPointerExit(null);
+            offer.Click();
+            Check(!full.gameObject.activeInHierarchy && Field<JObject>(hud,"picked")==plans[4] &&
+                  !Field<CoachFace[]>(hud,"buys")[2].gameObject.activeSelf,"Wrong second-page offer filter");
+        }
+        finally { CardArtSource.Fetch=null; }
+        packet["reportId"]=14;
+        foreach(JObject r in plans) {r["kills"]=0; r["mean"]=30; r["seconds"]=0;}
+        plans[0]["damage"]=640;plans[1]["damage"]=770;
+        view.Receive(packet); hud.Paint(view);
+        Check(Field<Text>(hud,"metricHeading").text=="30秒伤害" &&
+              Field<Text[]>(hud,"itemGains")[0].text=="+130 伤害" &&
+              Field<Text[]>(hud,"deltaLabel")[1].text=="+130","All misses hid damage gains");
+        packet["reportId"]=15;
+        plans[1]["kills"]=8;
+        view.Receive(packet); hud.Paint(view);
+        Check(Field<Text[]>(hud,"reached")[1].gameObject.activeInHierarchy &&
+              Field<Text[]>(hud,"reached")[1].text=="8/16" &&
+              Field<Text>(hud,"metricHeading").text=="均时(秒)","Mixed samples missed hit counts");
+        packet["reportId"]=16;
+        plans.Clear();
+        shop["message"]="缺少可对比的战斗数据";
+        view.Receive(packet); hud.Paint(view);
+        Check(title.text=="商店配阵" && Field<Text>(hud,"shopEmpty").gameObject.activeInHierarchy &&
+              !Field<CoachFace>(hud,"graphFrame").gameObject.activeInHierarchy &&
+              !Field<RectTransform>(hud,"comparison").gameObject.activeInHierarchy &&
+              !Field<RectTransform>(hud,"shopTable").gameObject.activeInHierarchy,
+              "A store without measured rows disappeared or showed stale combat numbers");
+        Field<CoachFace>(hud,"shopTab").Click();
+        Check(title.text=="站位优化","Missing owned tab for empty store");
+        Field<CoachFace>(hud,"shopTab").Click();
+        Check(title.text=="商店配阵","Missing return tab for empty store");
         packet["stale"]=true; view.Receive(packet); hud.Paint(view);
         Check(!Field<RectTransform>(hud,"shopRoot").gameObject.activeInHierarchy,"Old shopping list left active");
         Check(requests==0 && count==GameObject.Total,"Shop display change issued a simulation or rebuilt UI");
@@ -950,6 +1363,8 @@ public static class HudPreparationTests
         CheckThumbnailAspect();
         CheckTiers();
         CheckVerification();
+        CheckWindow();
+        CheckMonsterPortraits();
         CheckShop();
         Console.WriteLine("PASS: "+stages+" stages, early open and cancellation, update controls, no new controls on open");
     }

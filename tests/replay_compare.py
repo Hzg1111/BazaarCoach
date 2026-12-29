@@ -11,7 +11,7 @@ def main():
     parser.add_argument("--worker", required=True, type=Path)
     parser.add_argument("--pwsh", type=Path, help="Use the candidate's PowerShell runtime")
     parser.add_argument("--synthetic", action="store_true", help="Compare both modes using public fixtures")
-    parser.add_argument("--limit", type=int, choices=[24,64,128,256,512], default=24)
+    parser.add_argument("--limit", type=int, choices=[24,32,64,128,256,512], default=32)
     parser.add_argument("snapshots", nargs="*", type=Path)
     args = parser.parse_args()
     if not (args.snapshots or args.synthetic):

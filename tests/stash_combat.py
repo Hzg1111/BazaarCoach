@@ -153,7 +153,41 @@ def check(game, app, worker):
                 lance=next(c for c in cached[0]["cards"] if c["from"]==0)
                 assert (lance["hitBefore"],lance["hitAfter"]) == (35,35+n*25),lance
             assert state==snapshot
-        print("PASS: purchase calibration and independent carts agree in either order")
+        # Compare with the same wallet and a near-full or full physical stash.
+        # The lance counts every Small item, including stored items. A new
+        # preview item cannot buff the baseline, and an eleventh stored item
+        # cannot buff the trial after being replaced.
+        for stored in (9,10):
+            scene=deepcopy(state)
+            scene["player"]["attributes"]["Gold"]=0
+            scene["cards"][0]["attributes"]["DamageAmount"]=35+25*stored
+            for i in range(stored):
+                bench=item("Shuriken","S"+str(i),i)
+                bench["section"]="Stash"
+                scene["cards"].append(bench)
+            frozen=deepcopy(scene)
+            original=[("L",0),("R",3)]
+            fit=engine.Calibration()
+            for n in (0,1,2):
+                frame=scene if not n else shop.purchase(scene,shop.offers(scene)[:n],{})
+                boards=[original]
+                if n:
+                    boards.append([("L",0),("B",3),("G",4)][:n+1])
+                notes=[]
+                packet=engine.request(frame,boards,[foe],notes)
+                assert packet["player"]["attrs"]["Gold"]==0
+                fit.prepare(packet,notes)
+                with engine.worker(packet,notes) as run:
+                    fit.remember(packet,run)
+                    rows=run(dict(inspect=list(range(len(boards)))))
+                    assert not notes and all(not r["unsupported"] for r in rows)
+                    actual=[next(c["damage"] for c in row["stats"] if c["slot"]==0) for row in rows]
+                    expected=[35+25*stored]
+                    if n:
+                        expected.append(10+25*(n+min(10,stored+1)))
+                    assert actual==expected,(stored,n,actual,expected)
+            assert scene==frozen
+        print("PASS: zero gold, full and partial stash, no phantom effects, independent item trials")
     try:
         check_purchase_isolation()
     finally:

@@ -6,6 +6,7 @@ using System.Linq;
 namespace UnityEngine {
  public class Object { public static void DontDestroyOnLoad(Object o){} public static void Destroy(Object o){} }
  public class Texture:Object {public int width=60,height=90;}
+ public class Sprite:Object {public Texture texture;public Rect rect;}
  public enum RenderTextureFormat { RGB111110Float, RGB565 }
  public class RenderTexture:Texture {
     public static RenderTexture active;
@@ -110,6 +111,7 @@ namespace UnityEngine.UI {
  }
  public class MaskableGraphic:Component { public RectTransform rectTransform=>gameObject.transform; public Color color;public bool raycastTarget; public void SetVerticesDirty(){} protected virtual void OnPopulateMesh(VertexHelper v){} protected virtual void OnDisable(){} }
  public class RawImage:MaskableGraphic {public Texture texture;public Rect uvRect;}
+ public class Image:MaskableGraphic {public Sprite sprite;public bool preserveAspect;}
  public class GraphicRaycaster:Component {}
  public class Text:MaskableGraphic {
     public Font font; public int fontSize,resizeTextMinSize,resizeTextMaxSize;public FontStyle fontStyle;
@@ -123,6 +125,13 @@ internal class BppDock {
   public bool Slot(float now,float scale,int w,int h,out UnityEngine.Vector2 pos,out float side){pos=new UnityEngine.Vector2(1710,-45);side=52;return true;}
 }
 internal sealed class CardArtSource {
+    internal static Func<string,int,string,UnityEngine.RenderTexture> FetchFrame;
+    internal UnityEngine.RenderTexture LoadMonsterFrame(string id,int index,string tier)=>FetchFrame?.Invoke(id,index,tier);
+    internal static Func<string,int,System.Threading.Tasks.Task<UnityEngine.Sprite>> FetchMonster;
+    internal System.Threading.Tasks.Task<UnityEngine.Sprite> LoadMonster(string id,int index,out UnityEngine.Vector3 placement){
+        placement=new UnityEngine.Vector3(.005f,.015f,2.74f);
+        return FetchMonster?.Invoke(id,index);
+    }
     internal static Func<string,System.Threading.Tasks.Task<UnityEngine.Texture>> Fetch;
     internal System.Threading.Tasks.Task<UnityEngine.Texture> Load(string id){return Fetch?.Invoke(id);}
 }

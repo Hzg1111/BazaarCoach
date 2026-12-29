@@ -868,7 +868,65 @@ def _substitutions(layout, variants):
                 yield layout[:index] + ((other, slot),) + layout[index+1:], preferred and other == options[0]
 
 
-def generate(state, limit=64, *, enemies=(), retry=None, probe_leaders=None):
+def _comparable_variants(state, variants):
+    """Only spend spare probes on known differences between owned copies."""
+    cards = {c["id"]: c for c in state["cards"] if c.get("id") in variants}
+
+    def differs(a, b):
+        if a.get("tier") != b.get("tier") or set(a.get("tags") or ()) != set(b.get("tags") or ()):
+            return True
+        if (a.get("enchant") or "None") != (b.get("enchant") or "None"):
+            return True
+        left, right = a.get("attributes") or {}, b.get("attributes") or {}
+        # Stored copies can omit fields. Neither a missing observation nor
+        # the price originally paid proves a combat difference.
+        return any(left[k] != right[k] for k in left.keys() & right.keys()
+                   if k not in ("BuyPrice", "Cooldown") and type(left[k]) is int and type(right[k]) is int)
+
+    comparable = {}
+    for k, (options, _) in variants.items():
+        choices = tuple(other for other in options if differs(cards[k], cards[other]))
+        if choices:
+            comparable[k] = (choices, False)
+    return comparable
+
+
+def _restore_pairs(original, chosen, variants, key_for, limit):
+    """An extra roster can displace one or both sides of a same-slot trial.
+
+    Append only candidates already legal in the source pool, without moving
+    earlier probes or assigning any extra reserved confirmation slots.
+    """
+    if not variants or len(chosen) >= limit:
+        return
+    occupied = {key_for(board) for board in chosen}
+    prior = {key_for(board): board for board in original}
+    pairs = []
+    for key, board in prior.items():
+        if key in occupied:
+            continue
+        for other, _ in _substitutions(board, variants):
+            peer = key_for(other)
+            if peer in occupied:
+                chosen[board] = None
+                occupied.add(key)
+                if len(chosen) >= limit:
+                    return
+                break
+            if peer in prior and peer != key:
+                pairs.append((key, peer))
+
+    # When both were displaced, admit them as a unit or leave both out.
+    for pair in pairs:
+        missing = [key for key in pair if key not in occupied]
+        if len(chosen) + len(missing) > limit:
+            break
+        for key in missing:
+            chosen[prior[key]] = None
+            occupied.add(key)
+
+
+def generate(state, limit=64, *, enemies=(), retry=None, probe_leaders=None, plan=None):
     """Return board placements as [instance_id, absolute_left_socket] pairs.
 
     The baseline comes first, including an empty original board. Alternatives
@@ -1014,13 +1072,42 @@ def generate(state, limit=64, *, enemies=(), retry=None, probe_leaders=None):
                 if len(candidates) >= limit:
                     break
             seen = candidates
-        seen = tempo_search.weave(state, original, widths, seen, key_for, limit, result)
+        if plan is not None and total > sample:
+            plan.start(state, inv, links, key_for)
+        use_plan = plan is not None and plan.active
+        micro_keys = set() if use_plan else None
+        seen = tempo_search.weave(state, original, widths, seen, key_for, limit, result,
+                                   micro_keys=micro_keys)
+
+        def unused():
+            keep, incoming = _subsets(hand, widths), _subsets(stash, widths)
+            uses, rng = Counter(), Random(47117)
+            old = frozenset(hand)
+            for fill in reversed(available[-2:]):
+                for seq in _rosters(keep, incoming, fill, {}, links, rng):
+                    order = _connect(seq, links, old, uses)
+                    uses.update(zip(order, order[1:]))
+                    yield _pack(order, widths, min(start, low+capacity-fill))
+
+        initial = 0
         if probe_leaders and stash and total > 512 and tempo_search.has_room(seen):
+            # Feed the unchanged base prefix to expansion before *any*
+            # roster substitutions. Different starts change all later orders.
             prefix = list(islice(seen, tempo_search.PREFIX))
             starts = probe_leaders(prefix)
+            initial = len(prefix)
             seen, changed = tempo_search.expand(
                 seen, key_for, [prefix[i] for i in starts], widths, low, high, links, legal=inv.legal)
             result["expanded"] = changed
+        if use_plan:
+            plan.guard(initial, unused() if stash and total > 512 else None)
+            original_pool = seen
+            seen = plan.waves(seen, _direct_swaps(original, stash, widths), probe_leaders, initial)
+            if variants and len(seen) < limit and plan.changed:
+                _restore_pairs(original_pool, seen, _comparable_variants(state, variants), key_for, limit)
+            if result["microTested"] < result["microTotal"]:
+                # A newly paired challenger can also be a one-step move.
+                result["microTested"] = sum(key_for(b) in micro_keys for b in seen)
         if variants:
             # Variants must not push required same-roster moves out of the
             # budget. Re-index peers after interleaving the two streams.

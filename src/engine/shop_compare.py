@@ -1,11 +1,12 @@
-"""Local shop what-ifs. Purchased cards exist only in a copy of the snapshot."""
+"""Compare adding shop items to the build. Only the player makes purchases."""
 from copy import deepcopy
-from itertools import combinations, permutations
+from itertools import chain, combinations, islice, permutations
 
 import battle_engine
 import card_stats
 import client_text
 import damage_timeline
+import engine_host
 import health_effects
 import hero_hp
 import lineup_compare as ranking
@@ -20,11 +21,21 @@ def offers(state):
     if page.get("name") != "Encounter":
         return []
     items = {c["id"]: c for c in state["cards"] if c.get("type") == "Item"
-             and c.get("section") not in ("Hand", "Stash") and placements._width(c)}
-    def priced(c):
-        price = (c.get("attributes") or {}).get("BuyPrice")
-        return type(price) is int and price > 0
-    return [items[k] for k in page["selection"] if k in items and priced(items[k])]
+             and c.get("section") not in ("Hand", "Stash")}
+    stock = [items[k] for k in page["selection"] if k in items]
+    if not stock:
+        return []
+    # A merchant can offer free cards or publish prices after the selection.
+    # On older snapshots a priced item identifies the page, never which
+    # products may be tried. A free reward on its own is not a store.
+    merchant = client_text.record(dict(type="EventEncounter", template=page.get("encounter_id")))
+    if "Merchant" in (merchant.get("Tags") or ()):
+        return stock
+    for item in stock:
+        price = (item.get("attributes") or {}).get("BuyPrice")
+        if item.get("section") == "Shop" or (type(price) is int and price > 0):
+            return stock
+    return []
 
 
 def _sale(card, template, prices):
@@ -42,42 +53,28 @@ def _sale(card, template, prices):
     return (enchant.get("Attributes") or {}).get("SellPrice",value)
 
 
-def purchase(state, cart, prices):
+def purchase(state, cart, prices, positions=None):
+    """Stage one or two products outside the player's real inventory."""
     ids = [c["id"] for c in cart]
-    if (not ids or len(ids)!=len(set(ids)) or not set(ids).issubset(state["state"]["selection"])
-            or any(type(c["attributes"].get("BuyPrice")) is not int or c["attributes"]["BuyPrice"]<=0 for c in cart)):
-        return None
-    try:
-        inv = placements.Inventory(state,check_locks=False)
-    except ValueError:
-        return None
-    cost = sum(c["attributes"]["BuyPrice"] for c in cart)
-    gold = state["player"]["attributes"].get("Gold")
-    if type(gold) is not int or gold < cost:
+    if positions is None:
+        positions = {c["id"]: i for i,c in enumerate(offers(state))}
+    if not 1 <= len(ids) <= 2 or len(ids)!=len(set(ids)) or not set(ids) <= positions.keys():
         return None
     frame = deepcopy(state)
     attrs = frame["player"]["attributes"]
-    # The overlay is local to this hypothetical transaction. Calibration sees
-    # the original counters and inventory, fights see the post-purchase values.
-    frame["_purchase"] = dict(ids=ids, before={k:attrs[k] for k in ("Gold","GoldSpent","Custom_4")
-                                             if type(attrs.get(k)) is int})
-    attrs["Gold"] -= cost
-    if "GoldSpent" in attrs:
-        attrs["GoldSpent"] += cost
+    # Use the same wallet and spending history as the owned comparison.
+    # Weapon-count bonuses still include each new weapon exactly once.
+    before = {"Custom_4":attrs["Custom_4"]} if type(attrs.get("Custom_4")) is int else {}
+    frame["_purchase"] = dict(ids=ids, before=before, indices={k:positions[k] for k in ids})
     stock = {c["id"]: c for c in frame["cards"]}
-    occupied = {slot for slot in range(10) if inv.reserve & (1 << slot)}
-    # Larger cards first. Never sell anything to invent room for a purchase.
-    for original in sorted(cart, key=placements._width, reverse=True):
-        c = stock[original["id"]]
-        width = placements._width(c)
-        slot = next((i for i in range(11-width) if occupied.isdisjoint(range(i, i+width))), None)
-        if slot is None:
+    for key in ids:
+        c = stock[key]
+        if not placements._width(c):
             return None
-        occupied.update(range(slot, slot+width))
-        frame["state"]["selection"].remove(c["id"])
-        c.update(owner="player", section="Stash", socket=f"Socket_{slot}")
-        a = c["attributes"]
-        a.pop("BuyPrice")
+        frame["state"]["selection"].remove(key)
+        c.update(owner="player", section="ShopPreview", socket=None)
+        a = c["attributes"] = c.get("attributes") or {}
+        a.pop("BuyPrice",None)
         data = client_text.record(c) or {}
         if "SellPrice" not in a:
             # This hint is for search only. Let TierResolver recover the
@@ -86,41 +83,79 @@ def purchase(state, cart, prices):
             if type(price) is int:
                 a["SellPrice"] = price
                 c["_estimatedSale"] = True
-        if "Weapon" in (c.get("tags") or data.get("Tags") or ()) and "Custom_4" in attrs:
+        if "Weapon" in (c.get("tags") or data.get("Tags") or ()) and "Custom_4" in before:
             attrs["Custom_4"] += 1
     return frame
 
 
-def candidates(frame, cart, seeds, enemies, cap):
-    """Always try the purchase itself, including both orders of a two-card buy."""
+def candidates(frame, cart, seeds, enemies, cap, owned=(), best=0):
+    """Try both orders, direct substitutions and different owned rosters."""
     need = [c["id"] for c in cart]
     inv = placements.Inventory(frame)
-    search = placements.generate(frame, limit=max(64, cap*3), enemies=enemies)
     low, high, widths = inv.low, inv.high, inv.widths
     key = placement_effects.make_key(frame,widths,enemies)
-    space = sum(widths.values())
-    cost = sum(widths[k] for k in need)
+    span = sum(widths[k] for k in need)
+    if span + sum(widths[k] for k in inv.locked) > inv.capacity:
+        return [seeds[0]]
+    originals = set(dict(inv.original))
+    def removals(ids, minimum):
+        # Try an exact fit first. The first removal on a stash challenger
+        # should not just undo the swap that made it a strong starting point.
+        eligible = [i for i,k in enumerate(ids) if k not in inv.locked]
+        if not minimum:
+            yield (),0
+        for n in range(max(1,(minimum+2)//3), min(len(eligible),span)+1):
+            groups = {}
+            for drop in combinations(eligible,n):
+                width = sum(widths[ids[i]] for i in drop)
+                if minimum<=width<span+3:
+                    groups.setdefault((width,sum(ids[i] not in originals for i in drop)),{}).setdefault(
+                        drop[0],[]).append((drop,width))
+            for score in sorted(groups):
+                yield from placements._round_robin([iter(g) for g in groups[score].values()])
+
     def changes(seed):
         ids = [k for k,_ in seed]
         fill = sum(widths[k] for k in ids)
-        for n in range(min(len(ids),cost)+1):
-            for drop in combinations(range(len(ids)),n):
-                removed = sum(widths[ids[i]] for i in drop)
-                size = fill+cost-removed
-                if size > high-low+1 or space-size > 10 or removed>=cost+3:
-                    continue
-                for incoming in permutations(need):
-                    seq = [k for i,k in enumerate(ids) if i not in drop]
-                    for j,k in enumerate(incoming):
-                        seq.insert(drop[j] if j<len(drop) else len(seq), k)
-                    yield placements._pack(seq,widths,min(seed[0][1] if seed else low,high+1-size))
+        for drop,removed in removals(ids,max(0,fill+span-inv.capacity)):
+            size = fill+span-removed
+            for incoming in permutations(need):
+                seq = [k for i,k in enumerate(ids) if i not in drop]
+                for j,k in enumerate(incoming):
+                    seq.insert(drop[j] if j<len(drop) else len(seq), k)
+                yield placements._pack(seq,widths,min(seed[0][1] if seed else low,high+1-size))
     def filled():
+        # The normal generator enumerates a ten-cell physical bench. For
+        # larger trial pools, interleave the legal rosters it already found
+        # for the owned cards instead of rejecting the merchant or selling.
+        if sum(widths[k] for k in inv.stash) > 10:
+            seen_rosters = {frozenset(dict(b)) for b in seeds}
+            alternatives = []
+            for board in owned:
+                roster = frozenset(dict(board))
+                if roster not in seen_rosters:
+                    seen_rosters.add(roster)
+                    alternatives.append(changes(board))
+                    if len(alternatives)>=cap:
+                        break
+            yield from placements._round_robin(alternatives)
+            return
+        search = placements.generate(frame, limit=max(64, cap*3), enemies=enemies)
         for board in search["layouts"]:
             if set(need).issubset(dict(board)):
                 yield tuple(map(tuple,board))
     boards, seen = [seeds[0]], set()
-    direct = placements._round_robin([changes(seed) for seed in seeds])
-    for board in placements._round_robin([direct,filled()]):
+    starts = [seeds[best]]+[b for b in seeds if b!=seeds[best]]
+    direct = placements._round_robin([changes(seed) for seed in starts])
+    # Allow the newly added item to benefit from a neighbouring card even
+    # when a full board only admits one legal choice of which item to swap.
+    def moves():
+        for seed in starts:
+            layout = next((b for b in changes(seed) if inv.legal(b)),None)
+            if layout:
+                near = tempo_search.sources(frame,layout)
+                yield from islice(tempo_search.local_moves(layout,widths,low,high,*near),cap)
+    for board in chain(placements._round_robin([direct,filled()]),moves()):
         if not inv.legal(board):
             continue
         signature = key(board)
@@ -185,31 +220,41 @@ def evaluate(frame, boards, enemies, hp, samples, seed, current, *, buying, cali
             original_opening.update(simulation._opening_stats(execute, [0]).get(0, {}))
         if buying and valid:
             _,items = simulation._board_items(frame, boards)
+            for key, index in frame["_purchase"]["indices"].items():
+                items[key].update(purchased=True,source=index)
             groups = [dict(fast=dict(id=r["layout"])) for r in valid]
             displays = simulation._display_layouts(boards,items,dict(groups=groups),[])
-            # A stored purchase can already buff the first board. Only the
-            # unmodified, free session describes the real pre-purchase state.
+            # Use the real owned board before applying the new item's effects.
             simulation._opening_changes(displays, execute, original=original_opening or {})
             for r in valid:
                 r["cards"]=displays[r["layout"]]
         return valid
 
 
+def panel(stock, result, message=""):
+    """The merchant is a page. A comparison is optional content on that page."""
+    return dict(tested=0, samples=result["samples"], boardStart=result.get("boardStart",0),
+                boardEnd=result.get("boardEnd",9), rows=[], message=message,
+                offers=[dict(name=client_text.lookup(c).get("name") or c["name"],
+                             width=placements._width(c) or 0, template=c.get("template"))
+                        for c in stock])
+
+
 @card_stats.report_records()
 def compare(state,result,hp,current,layout):
     stock = offers(state)
-    gold = state["player"]["attributes"].get("Gold")
-    if not stock or type(gold) is not int or hp != hero_hp.training_hp(state["run"]["day"]):
+    if not stock:
         return None
+    report = panel(stock,result,"缺少可对比的战斗数据")
     if not result.get("_packet") or not result.get("_boards"):
-        return None
+        return report
     info = result["comparison"]
     if not info.get("base"):
-        return None
+        return report
     prices = result["_packet"]["mode"]["StandardPrices"]["ItemSellPrices"]
     enemies = [e for e in result["_packet"]["enemies"][:-1]]
     if not enemies:
-        return None
+        return report
     names = {0:"原位"}
     for group in info["groups"]:
         for k in ("fast","best"):
@@ -217,69 +262,73 @@ def compare(state,result,hp,current,layout):
                 names[group[k]["id"]]=group["name"]
     seeds = [result["_boards"][i] for i in names]
     samples,seed = result["samples"], result["seed"]
-    cap = {24:10,64:14,128:20,256:28,512:40}.get(result["limit"],12)
-    carts = []
-    for n in (1,2):
-        for cart in combinations(stock,n):
-            frame = purchase(state,cart,prices)
-            if frame is not None:
-                carts.append((cart,frame))
-    if not carts:
-        return None
+    cap = {24:10,32:10,64:14,128:20,256:28,512:40}.get(result["limit"],12)
     calibration = result.get("_fit") or battle_engine.Calibration()
     opening = {}
     free = evaluate(state,seeds,enemies,hp,samples,seed,current,buying=False,
                     calibration=calibration,original_opening=opening)
     if not free or free[0]["layout"] != 0:
-        return None
+        return report
     def tradeoff(r):
         return bool(r["lostControl"] and r["wins"] == free[0]["wins"] == samples*len(enemies))
     base = min((r for r in free if r["wins"]>=free[0]["wins"] and not tradeoff(r)),key=ranking.speed_key)
-    def entry(r, label, cards, cost=0, stable=False):
-        return dict(name=label,cost=cost,stable=stable,layout=cards,control=r["lostControl"] if tradeoff(r) else "",
+    def entry(r, label, cards, stable=False):
+        return dict(name=label,stable=stable,layout=cards,control=r["lostControl"] if tradeoff(r) else "",
                     mean=round(r["profile_ms"]/1000,3),kills=r["outcomes"].count("W"),
                     damage=r["offense"],seconds=(r["killMs"] or 0)/1000,
                     curve=damage_timeline.curve(r["timelines"]))
-    def free_entry(r):
-        i = list(names)[r["layout"]]
-        return entry(r,names[i],layout(result,dict(id=i)))
-    held = [free_entry(base)]
-    for r in free:
-        if r is not base and list(names.values())[r["layout"]] not in [a["name"] for a in held]:
-            held.append(free_entry(r))
-    paid, tests = [], 0
-    for cart,frame in carts:
+    # Other owned-only alternatives already have their own tab. Use the
+    # strongest comparable owned result as the single reference for all rows.
+    reference = list(names)[base["layout"]]
+    held = entry(base,names[reference],layout(result,dict(id=reference)))
+    plans = []
+    report["message"] = ""
+    # Do not discard the other offers if one product has incomplete data.
+    indices = []
+    positions = {c["id"]:i for i,c in enumerate(stock)}
+    for i,c in enumerate(stock):
+        data = client_text.record(c)
+        if (not report["offers"][i]["width"] or c.get("tier") not in (data.get("Tiers") or {})
+                or c.get("enchant") not in (None,"","None") and
+                c["enchant"] not in (data.get("Enchantments") or {})):
+            report["offers"][i]["issue"] = "数据不全"
+        else:
+            indices.append(i)
+    carts = [ix for n in (1,2) for ix in combinations(indices,n)]
+    for ix in carts:
         if current and not current():
             raise battle_engine.Superseded("局面已变化")
-        boards = candidates(frame,cart,seeds,enemies,cap)
-        if len(boards)<2:
-            continue
-        tests+=len(boards)-1
-        choices=evaluate(frame,boards,enemies,hp,samples,seed,current,buying=True,
-                         calibration=calibration,original_opening=opening)
+        cart = [stock[i] for i in ix]
+        try:
+            frame = purchase(state,cart,prices,positions)
+            boards = candidates(frame,cart,seeds,enemies,cap,result["_boards"],base["layout"]) if frame else []
+            if len(boards)<2:
+                if len(ix)==1:
+                    report["offers"][ix[0]]["issue"]="无可用站位"
+                continue
+            report["tested"]+=len(boards)-1
+            choices=evaluate(frame,boards,enemies,hp,samples,seed,current,buying=True,
+                             calibration=calibration,original_opening=opening)
+        except (battle_engine.Superseded,engine_host.HostFailure):
+            raise
+        except (ValueError,KeyError,TypeError):
+            # Baseline was already checked. Only this combination is invalid.
+            choices = []
         if not choices:
+            if len(ix)==1:
+                report["offers"][ix[0]]["issue"]="效果未核实"
             continue
         def qualifies(r):
             return (not tradeoff(r) and not r["uncertain"] and not base["uncertain"] and r["wins"]>=base["wins"]
                     and ranking.speed_key(r)<ranking.speed_key(base)
                     and ranking.reliable_gain(base,r,2*len(carts)))
         pick = min(choices,key=lambda r:(not qualifies(r),r["wins"]<base["wins"],ranking.speed_key(r)))
-        price=sum(c["attributes"]["BuyPrice"] for c in cart)
-        bought = {c["id"] for c in cart}
-        incoming = {placements._slot(c) for c in frame["cards"] if c["id"] in bought}
         cards=layout(dict(layouts={0:pick["cards"]}),dict(id=0))
-        for c in cards:
-            if c["from"]<0 and c["source"] in incoming:
-                c["purchased"]=True
-        title=" + ".join(client_text.lookup(c).get("name") or c["name"] for c in cart)
-        row=entry(pick,title,cards,price,qualifies(pick))
-        row["offers"]=[i for i,c in enumerate(stock) if c["id"] in bought]
+        title=" + ".join(report["offers"][i]["name"] for i in ix)
+        row=entry(pick,title,cards,qualifies(pick))
+        row["offers"]=list(ix)
         row["risk"]=pick["wins"]<base["wins"] or pick["uncertain"]
-        paid.append(row)
-    if not paid:
-        return None
-    paid.sort(key=lambda x:(not x["stable"],-x["kills"],x["mean"],x["cost"]))
-    return dict(gold=gold,tested=tests,samples=samples,boardStart=result["boardStart"],boardEnd=result["boardEnd"],
-                rows=[held[0],*paid,*held[1:]],
-                offers=[dict(name=client_text.lookup(c).get("name") or c["name"],
-                             cost=c["attributes"]["BuyPrice"],template=c.get("template")) for c in stock])
+        plans.append(row)
+    plans.sort(key=lambda x:(not x["stable"],-x["kills"],x["mean"],-x["damage"]))
+    report["rows"]=[held,*plans]
+    return report

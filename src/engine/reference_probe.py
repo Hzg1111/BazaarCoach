@@ -70,7 +70,7 @@ class ReferenceCache:
                 for pair in batch["pairs"]]
 
 
-def profile_bound(references, first, costs, boards, families, weapons, samples):
+def profile_bound(references, first, costs, boards, families, weapons, samples, *, protected=()):
     """Prove that a partially scored alternative cannot enter the shortlist.
 
     No monotonic damage assumption: even an instant kill on every remaining
@@ -78,6 +78,7 @@ def profile_bound(references, first, costs, boards, families, weapons, samples):
     """
     original = dict(boards[0])
     possible = {i for i, b in enumerate(boards) if dict(b).keys() != original.keys()}
+    required = set(protected)
     cores = {}
     for i in possible:
         roster, core = families[i]
@@ -95,26 +96,26 @@ def profile_bound(references, first, costs, boards, families, weapons, samples):
             qualified.discard(r["layout"])
     if 0 not in qualified:
         return None
-    seen, protected = set(), {0}
+    seen, proven = set(), {0}
     for cutoff, i in ordered:
         if i in qualified:
-            protected.add(i)
+            proven.add(i)
             seen.add(families[i][1])
             if len(seen) == budget:
                 break
     else:
         return None
     for group in ranking._weapon_groups(weapons, len(boards)):
-        if protected.isdisjoint(group["indices"]):
+        if proven.isdisjoint(group["indices"]):
             possible.difference_update(group["indices"])
     def dominated(r, minimum_ms):
         i = r["layout"]
-        return (i in possible and not ranking._direct(original, boards[i])
+        return (i not in required and i in possible and not ranking._direct(original, boards[i])
                 and (-r["outcomes"].count("W"), minimum_ms) > cutoff)
     return dominated
 
 
-def screen(references, trials, formations, boards, families, weapons, samples):
+def screen(references, trials, formations, boards, families, weapons, samples, *, protected=()):
     """Skip a suffix only when it cannot win *any* protected shortlist slot.
 
     When the baseline is perfect against every reference, a winning swap must
@@ -128,6 +129,7 @@ def screen(references, trials, formations, boards, families, weapons, samples):
     original = dict(boards[0])
     swaps = set(formations[1]["indices"])
     forced = set(range(count)) - swaps
+    forced.update(protected)
     forced.update(i for i in swaps if ranking._direct(original, boards[i]))
     # If copies of one roster can have different output cores, an earlier
     # representative might exclude another. Require the full comparison.

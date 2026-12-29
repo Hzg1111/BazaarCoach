@@ -32,7 +32,7 @@ import shop_compare
 import review_trials
 
 
-_LIMITS = {f"limit={n}": n for n in (24, 64, 128, 256, 512)}
+_LIMITS = {f"limit={n}": n for n in (24, 32, 64, 128, 256, 512)}
 _TIERS = {"Bronze": "铜", "Silver": "银", "Gold": "金", "Diamond": "钻", "Legendary": "传"}
 _ENCHANTS = {"Deadly": "致命", "Fiery": "烈焰", "Golden": "黄金", "Heavy": "沉重",
              "Icy": "冰冻", "Mossy": "苔藓", "Obsidian": "黑曜石", "Radiant": "光耀",
@@ -82,7 +82,7 @@ def _layout(result, pick):
         else:
             # Identical copies can move independently. Keep the original socket
             # on both labels so a swap is visible even when the names match.
-            suffix = ("仓" if card["from"] < 0 else "") + str(card["source"])
+            suffix = ("店" if card.get("purchased") else "仓" if card["from"] < 0 else "") + str(card["source"])
             card["short"] = _short(name, 4-len(suffix)) + suffix
     return cards
 
@@ -389,7 +389,7 @@ def _summary(info, result):
                    reasonCode=entry.get("reasonCode", ""),
                    best=base["win_pct"], reason=entry.get("reason") or "保留原位")
         row["combatXp"] = entry.get("combatXp")
-        row["originalPve"] = review_trials.progress_info(base.get("pve"), row["combatXp"])
+        row["originalPve"] = review_trials.progress_info(base.get("pve"), row["combatXp"], base["wins"])
         row["pve"] = row["originalPve"]
         # Only the engine's paired comparison may recommend a different board.
         chosen = results.get(entry.get("recommended"))
@@ -398,7 +398,7 @@ def _summary(info, result):
             row["reason"] = "推荐结果未核实，暂不建议调整"
         else:
             row["layout"] = _layout(result, chosen)
-            row["pve"] = review_trials.progress_info(chosen.get("pve"), row["combatXp"])
+            row["pve"] = review_trials.progress_info(chosen.get("pve"), row["combatXp"], chosen["wins"])
             if "_boards" in result:
                 row.update(_layoutId=chosen["id"], bestWins=chosen["wins"])
             if chosen["id"]:
@@ -533,7 +533,7 @@ class Bridge:
         info = dict(self.info, targetHp=hp, rows=[dict(row, hp=hp) for row in self.info["rows"]])
         result = dict(self.cached, comparison=comparison, damage=dict(self.cached["damage"], hp=hp))
         report = _formation_summary(info, result)
-        if hp == self.cached["basisHp"] and hp == info["autoHp"] and self.cached.get("shop"):
+        if hp == self.cached["basisHp"] and self.cached.get("shop"):
             report["shop"] = self.cached["shop"]
         self.reviews.bind(report, result.get("_boards"))
         report["reportId"] = self.report_id
@@ -584,13 +584,17 @@ class Bridge:
                                      target_hp=target_hp, current=current, timeline=target_hp is not None)
         if review:
             result["_seeking"] = True
-        elif target_hp and result.get("_packet") and shop_compare.offers(state) and current():
+        # Seeking a new formation replaces the report. Compare the store on
+        # the same seeds and sample count instead of losing its tab.
+        if target_hp and (stock := shop_compare.offers(state)):
             try:
+                if not current():
+                    raise battle_engine.Superseded("局面已变化")
                 result["shop"] = shop_compare.compare(state,result,target_hp,current,_layout)
             except battle_engine.Superseded:
                 raise
-            except (ValueError,KeyError,TypeError,OSError) as exc:
-                result.setdefault("warnings",[]).append("商店方案计算失败，显示持有阵容 · "+type(exc).__name__)
+            except (ValueError,KeyError,TypeError,OSError):
+                result["shop"] = shop_compare.panel(stock,result,"商店对比失败")
         return dict(result, limit=result.get("limit", limit))
 
     def _observe(self, active=False):
