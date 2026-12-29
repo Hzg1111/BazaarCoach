@@ -86,7 +86,13 @@ def check(game, app, worker):
         n=remaining + 1
         a=card('Tommoo Gun',0, Ammo=remaining, AmmoMax=50, DamageAmount=remaining + 2*n + extra)
         b=card('Rifle',1, Ammo=1, AmmoMax=1, DamageAmount=20 + 2*n)
-        return combat(packet([a,b,card('Loaded Fury',0,'Skill')], {'Tommoo Gun':0}))
+        p=packet([a,b,card('Loaded Fury',0,'Skill')], {'Tommoo Gun':0})
+        with engine.worker(p,[]) as send:
+            preview=send(dict(inspect=[0,1]))
+        assert all(not r["unsupported"] for r in preview)
+        totals=[next(c["damage"] for c in r["stats"] if c["slot"]==0) for r in preview]
+        assert totals==[152+extra,150+extra],("Opening ammo preview",remaining,totals)
+        return combat(p)
 
     def multishot(remaining):
         a = card('Shuriken',0, Ammo=remaining, AmmoMax=4, Multicast=remaining)

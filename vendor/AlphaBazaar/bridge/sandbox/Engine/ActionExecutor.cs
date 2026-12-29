@@ -333,7 +333,7 @@ public static partial class ActionExecutor
                     // acquire DamageAmount from zero; the seven weapons do.
                     if (!AttributeApplicable(target, modify.AttributeType)) continue;
                     var current = target.GetAttributeValue(modify.AttributeType) ?? 0;
-                    var delta = CombatEngine.ModifierDelta(modify.Operation, current, value);
+                    var delta = engine.ModifierDelta(modify.Operation, current, value);
                     // Icebreaker and other cleanses subtract 1,000,000 ms. A
                     // negative balance would silently cancel subsequent freezes.
                     if (modify.AttributeType == ECardAttributeType.Freeze && delta < 0)
@@ -690,7 +690,7 @@ public static partial class ActionExecutor
                 {
                     engine.RecordEffectExecution("PlayerModifyAttribute", host, combatant);
                     var current = combatant.GetAttributeValue(playerModify.AttributeType) ?? 0;
-                    var delta = CombatEngine.ModifierDelta(playerModify.Operation, current, value);
+                    var delta = engine.ModifierDelta(playerModify.Operation, current, value);
                     engine.ApplyPlayerAttribute(combatant, playerModify.AttributeType, delta, host, playerModify.Duration);
                     if (engine.Lapsing(playerModify.Duration) is { } until && delta != 0)
                         engine.RunTemporaries.Add(new CombatEngine.TemporaryPlayerGain(combatant, playerModify.AttributeType, delta, until));

@@ -46,6 +46,8 @@ $prior = [IO.File]::ReadAllText($version)
 [IO.File]::Copy("$PSScriptRoot\payload\BepInEx\BazaarCoach\VERSION", $version, $true)
 if ([IO.File]::Exists("$PSScriptRoot\rollback")) {
     [IO.File]::WriteAllText($version, $prior)
+    Write-Host 'pwsh.exe 0x80131506 CET'
+    1..5 | ForEach-Object { Write-Host "Recovery check $_" }
     Write-Host 'Rolled back.'
     exit 7
 }
@@ -81,6 +83,7 @@ exit 0
     Assert-Condition ([IO.File]::ReadAllText($version) -eq $installed) $log
     Assert-Condition ([IO.File]::Exists("$game\called") -eq ($case -in 'success','rollback')) $log
     Assert-Condition ($log.Contains($reason)) $log
+    if ($case -eq 'rollback') { Assert-Condition ($log.Contains('0x80131506 CET')) 'Missing engine exit code' }
     Assert-Condition (![IO.File]::Exists("$job\escape") -and ![IO.File]::Exists($package) -and ![IO.Directory]::Exists("$job\unpack")) 'unexpected extraction artifacts'
     Assert-Condition ([IO.File]::ReadAllText("$updates\other\package.zip") -eq 'keep') 'unrelated download changed'
     Write-Host "PASS $case"

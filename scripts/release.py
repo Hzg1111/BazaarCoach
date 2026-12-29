@@ -21,12 +21,13 @@ USER_FILES = ("Install.cmd", "Uninstall.cmd", "Check.cmd", "setup.ps1")
 DOCUMENTS = ("README.md", "CHANGELOG.md", "LICENSE", "THIRD-PARTY.md", "VERSION")
 # No recursive copy of the checkout, game folder, or user profile.
 SOURCE = (*DOCUMENTS, ".gitignore", ".gitattributes", "docs/*.md",
-          "scripts/release.py", "scripts/mirror_cnb.py", "scripts/build.ps1", "scripts/runtimes.lock.json",
+          "scripts/release.py", "scripts/acceptance.py", "scripts/mirror_cnb.py", "scripts/build.ps1", "scripts/runtimes.lock.json",
           *("scripts/installer/" + name for name in USER_FILES),
           "src/plugin/*.cs", "src/engine/*.py", "src/engine/cnb_repo.txt",
           "src/engine/install_update.ps1", "src/engine/battle/*.cs",
           "vendor/AlphaBazaar/LICENSE", "vendor/AlphaBazaar/bridge/sandbox/*/*.cs",
           "tests/engine/*.py", "tests/plugin/*.ps1", "tests/plugin/*.cs", "tests/*.py", "tests/lab_clocks.ps1",
+          "tests/acceptance/*.py", "tests/acceptance/cases.json",
           ".github/workflows/*.yml", ".github/ISSUE_TEMPLATE/*.yml")
 
 
@@ -128,36 +129,36 @@ def publish(path, dist):
         pending.unlink(missing_ok=True)
 
 
-def stage(game, cache, tmp):
+def stage(game, cache, tmp, source):
     stage_dir = tmp / "stage"
     app = stage_dir / APP
     runtime = app / "runtime"
     runtimes(cache, runtime)
     # Roslyn and the battle runtime must target the exact same .NET version.
     subprocess.run([runtime / "pwsh/pwsh.exe", "-NoLogo", "-NoProfile", "-NonInteractive",
-                    "-File", ROOT / "scripts/build.ps1", "-Game", game, "-OutDir", tmp / "bin"],
-                   check=True, cwd=ROOT)
+                    "-File", source / "scripts/build.ps1", "-Game", game, "-OutDir", tmp / "bin"],
+                   check=True, cwd=source)
     copy(tmp / "bin/BazaarCoach.dll", stage_dir / "payload/BepInEx/plugins/BazaarCoach.dll")
     copy(tmp / "bin/CoachBattle.dll", app / "engine/battle/CoachBattle.dll")
-    for path in sorted((ROOT / "src/engine").glob("*.py")):
+    for path in sorted((source / "src/engine").glob("*.py")):
         copy(checked_text(path), app / "engine" / path.name)
-    copy(checked_text(ROOT / "src/engine/cnb_repo.txt"), app / "engine/cnb_repo.txt")
-    helper = checked_text(ROOT / "src/engine/install_update.ps1")
+    copy(checked_text(source / "src/engine/cnb_repo.txt"), app / "engine/cnb_repo.txt")
+    helper = checked_text(source / "src/engine/install_update.ps1")
     (app / "engine" / helper.name).write_text(helper.read_text("utf-8-sig"), encoding="utf-8-sig", newline="\r\n")
     for name in USER_FILES:
-        script = checked_text(ROOT / "scripts/installer" / name)
+        script = checked_text(source / "scripts/installer" / name)
         # .cmd and PowerShell 5.1 must also work after a Linux git checkout.
         text = script.read_text(encoding="utf-8-sig")
         (stage_dir / name).write_text(text, encoding="utf-8-sig" if name.endswith(".ps1") else "ascii",
                                      newline="\r\n")
     for name in DOCUMENTS:
-        copy(ROOT / name, stage_dir / name)
-    for path in (ROOT / "docs").glob("*.md"):
+        copy(source / name, stage_dir / name)
+    for path in (source / "docs").glob("*.md"):
         copy(path, stage_dir / "docs" / path.name)
     for name in ("VERSION", "THIRD-PARTY.md", "LICENSE"):
-        copy(ROOT / name, app / name)
-    copy(ROOT / "vendor/AlphaBazaar/LICENSE", app / "licenses/AlphaBazaar.txt")
-    copy(ROOT / "scripts/runtimes.lock.json", app / "licenses/runtimes.lock.json")
+        copy(source / name, app / name)
+    copy(source / "vendor/AlphaBazaar/LICENSE", app / "licenses/AlphaBazaar.txt")
+    copy(source / "scripts/runtimes.lock.json", app / "licenses/runtimes.lock.json")
     files = [(p.relative_to(stage_dir).as_posix(), p) for p in stage_dir.rglob("*") if p.is_file()]
     (stage_dir / "SHA256SUMS").write_bytes(manifest([(n, p) for n, p in files if n.startswith("payload/")]))
     return sorted(files + [("SHA256SUMS", stage_dir / "SHA256SUMS")])
@@ -182,6 +183,8 @@ def pack(out, files):
 
 
 def main():
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import acceptance
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--game", type=Path)
     parser.add_argument("--output", type=Path, default=ROOT / "dist",
@@ -189,7 +192,12 @@ def main():
     parser.add_argument("--cache", type=Path, default=ROOT / ".cache")
     parser.add_argument("--download", action="store_true", help="Download missing pinned runtime packages")
     parser.add_argument("--source-only", action="store_true", help="No game or runtime downloads required")
+    parser.add_argument("--check-only", action="store_true", help="Check a temporary candidate without exporting it")
+    parser.add_argument("--upgrade-from", type=Path, help="Also exercise an isolated upgrade from a trusted Windows ZIP")
+    parser.add_argument("--compare-worker", type=Path, help="Additionally require parity with this trusted baseline DLL")
     args = parser.parse_args()
+    if args.source_only and (args.upgrade_from or args.compare_worker):
+        parser.error("Upgrade and worker comparisons require a full Windows build")
     if not re.fullmatch(r"\d+\.\d+\.\d+", VERSION):
         parser.error("Invalid VERSION")
     src = sources()
@@ -199,19 +207,30 @@ def main():
         fetch(args.cache, args.download)
     build, dist = ROOT / "build", args.output
     build.mkdir(exist_ok=True)
-    dist.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="pkg-", dir=build) as tmp:
         tmp = Path(tmp)
         source_zip = tmp / (STEM + "-source.zip")
         pack(source_zip, [("BazaarCoach/" + name, path) for name, path in src])
+        # Build and test one frozen snapshot, even if the checkout is being edited.
+        with zipfile.ZipFile(source_zip) as z:
+            z.extractall(tmp / "verification")
+        source = tmp / "verification/BazaarCoach"
         outputs = [source_zip]
         if not args.source_only:
             binary = tmp / (STEM + "-win-x64.zip")
-            pack(binary, stage(args.game.resolve(), args.cache, tmp))
+            pack(binary, stage(args.game.resolve(), args.cache, tmp, source))
             outputs.append(binary)
             sums = tmp / "SHA256SUMS.txt"
             sums.write_bytes(manifest([(p.name, p) for p in outputs]))
             outputs.append(sums)
+        # Only a complete check of these exact bytes may reach the output directory.
+        passed = acceptance.verify(tmp, outputs, VERSION, None if args.source_only else args.game.resolve(),
+                                   upgrade=args.upgrade_from, reference=args.compare_worker)
+        if not passed:
+            raise SystemExit("Acceptance failed. Candidate was not exported.")
+        if args.check_only:
+            return
+        dist.mkdir(parents=True, exist_ok=True)
         for path in outputs:
             print(path.name, path.stat().st_size, digest(path), flush=True)
             publish(path, dist)

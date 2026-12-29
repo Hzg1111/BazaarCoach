@@ -1,0 +1,70 @@
+[
+  {
+    "id": "P0-01", "suite": "combat", "test": "shop_growth",
+    "evidence": "实卡合成牌面",
+    "given": "铜级 Junkyard Lance 和一件小件，永久伤害为 0 或 10。另用银级 Iron Sharpens Iron 和步枪作对照",
+    "when": "试买一至两件小件、移仓，或买入武器后切换最左武器",
+    "then": "每多持有一件小件，长枪首击增加 25。移仓不改总量。武器加成从 20 增至 22 后随目标移动，永久伤害不变",
+    "required": {"baseline": 2, "single": 2, "double": 2, "stored": 4, "unchanged": 2, "counter": 1, "transfer": 1}
+  },
+  {
+    "id": "P0-02", "suite": "offline", "test": "locked_items",
+    "evidence": "合成标签与有界枚举",
+    "given": "场上有不可入仓的物品 A，分别使用可见和隐藏的 Unstashable，同时设置未锁定对照",
+    "when": "遍历五档搜索、重搜、同名变体、试买、前 64 阵及深搜复核，有多起点搜索时检查真实初筛回调",
+    "then": "所有候选均包含锁定实例，原阵仍在首位，未锁定时能正常交换",
+    "required": {"domain": 1, "visible": 5, "hidden": 5, "unlocked": 5, "retry": 10, "shop": 10,
+                 "prefix": 2, "deep": 2, "depth-path": 2, "review": 10, "copies": 10,
+                 "baseline": 15, "alternative": 15, "offers": 15}
+  },
+  {
+    "id": "P0-03", "suite": "combat", "test": "persistent_tags",
+    "evidence": "实卡合成牌面，固定附魔抽取，另测移除附魔",
+    "given": "两张对照手里剑只有永久 Friend 不同，银级 Beautiful Friendship 提供 5 点加成",
+    "when": "开战后由 Bedazzler 施加 Turbo，另用移除动作去掉 Turbo",
+    "then": "附魔实际变化，永久 Friend 仍提供 5 点伤害，普通物品不获额外加成",
+    "required": {"before": 2, "enchant": 2, "before-remove": 2, "remove": 2, "changed": 8, "ammo": 8}
+  },
+  {
+    "id": "P0-04", "suite": "offline", "test": "paired_review",
+    "evidence": "可控战斗结果与实际 C# 战报视图",
+    "given": "原位首测少胜一场，继续搜索找到全胜候选",
+    "when": "手动与后台各验证候选落后、打平和领先，另检查只有候选结果的旧战报",
+    "then": "比较不同阵容用相同的 256 个种子。未超过原位就撤回，缺配对证据不标优化，显示与验证结果一致",
+    "required": {"manual": 3, "background": 3, "withdraw": 4, "retain": 2, "view": 6, "unpaired": 1, "display": 6}
+  },
+  {
+    "id": "P0-05", "suite": "combat", "test": "death_edges",
+    "evidence": "合成死亡监听，含原始一次性复活对照",
+    "given": "一次性或可重复的复活监听，两个错开出手的致命攻击",
+    "when": "两次死亡相隔一帧或两帧，另测敌方死亡回调在同帧造成己方死亡",
+    "then": "每次死亡触发一次符合条件的复活，原始一次性复活仍只能触发一次",
+    "required": {"once": 1, "adjacent": 1, "spaced": 1, "hits": 3, "counterattack": 1, "response": 1}
+  },
+  {
+    "id": "P0-06", "suite": "combat", "test": "destroyed_aura",
+    "evidence": "合成开战触发，分别使用原卡属性引用和固定值光环",
+    "given": "Stained Glass Window 为相邻武士刀提供冷却缩减",
+    "when": "开战分别保留、禁用、永久摧毁光环来源",
+    "then": "确认摧毁动作已发生。失效后冷却与无光环组相等，存活组必须更快",
+    "required": {"active": 1, "disabled": 1, "destroyed": 1, "fixed-active": 1, "fixed-disabled": 1,
+                 "fixed-destroyed": 1, "event": 6, "timing": 6}
+  },
+  {
+    "id": "P0-07", "suite": "combat", "test": "shop_price",
+    "evidence": "实卡模板与合成报价",
+    "given": "显式零售价、继承零售价、正常尺寸与 Tiny 物品",
+    "when": "在商店试买并上场，读取开战售价",
+    "then": "显式售价及其继承值优先，缺省按模板原始尺寸计算，缩小不改变基础售价。普通和黄金 Heirlooms 首次护盾分别为 2、4",
+    "required": {"zero": 1, "inherited": 1, "ordinary": 1, "tiny": 1, "width": 4, "shield": 2}
+  },
+  {
+    "id": "P0-08", "suite": "offline", "test": "valid_sockets",
+    "evidence": "双物品格位有界穷举",
+    "given": "10 格容器，两件不同实例，宽度分别为 1 至 3，起始格分别为 0 至 9",
+    "when": "手牌和仓库各遍历 900 种输入，并检查拖动、重复实例及恢复落位",
+    "then": "两个容器独立检查。每个容器恰好接受 516 种合法摆法，拒绝 213 种域内重叠及 171 种越界",
+    "required": {"Hand-legal": 516, "Hand-overlap": 213, "Hand-bounds": 171,
+                 "Stash-legal": 516, "Stash-overlap": 213, "Stash-bounds": 171, "counts": 2, "transition": 4}
+  }
+]

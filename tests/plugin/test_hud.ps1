@@ -1,5 +1,5 @@
 #Requires -Version 7.0
-param([string]$Python = 'python.exe')
+param([string]$Python = 'python.exe', [switch]$ReviewProbe)
 $ErrorActionPreference = 'Stop'
 $executable = (Get-Command -Name $Python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 $src = Join-Path $PSScriptRoot '..\..\src\plugin'
@@ -10,6 +10,11 @@ $files += Join-Path $PSScriptRoot 'HudPreparationTests.cs'
 $refs = @(Get-ChildItem -LiteralPath (Join-Path $PSHOME 'ref') -Filter '*.dll' | ForEach-Object { $_.FullName })
 $refs += [Newtonsoft.Json.Linq.JObject].Assembly.Location
 Add-Type -Path $files -ReferencedAssemblies $refs -CompilerOptions '/nowarn:1701'
+if ($ReviewProbe) {
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+    [Console]::WriteLine([HudPreparationTests]::ReviewTitles([Console]::In.ReadToEnd()))
+    return
+}
 [HudPreparationTests]::Run()
 $fixture = @'
 import json, sys, time

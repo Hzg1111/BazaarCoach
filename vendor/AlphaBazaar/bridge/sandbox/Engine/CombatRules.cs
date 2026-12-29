@@ -142,7 +142,7 @@ public sealed record CombatRules
         $"frame={FrameMs}ms multicastDelay={MulticastDelayMs}ms "
         + $"max={MaxCombatMs / 1000}s | "
         + $"SOURCED burn={BurnIntervalMs}ms(shieldHalves+absorbs) "
-        + $"poison/regen={PoisonIntervalMs}ms(separate, poisonBypassesShield) "
+        + $"poison={PoisonIntervalMs}ms(bypassShield={PoisonBypassesShield}) regen={RegenIntervalMs}ms "
         + $"healCleanse={HealCleansePercent}%(no lifesteal/regen) "
         + $"crit={(CritEnabled ? "on(+" + CritBaseBonusPercent + "%)" : "off")} "
         + $"tempo={(TempoEnabled ? TempoGainPerTick + "/" + TempoGainCooldownMs + "ms" : "off")} | "

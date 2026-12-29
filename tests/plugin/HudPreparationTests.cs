@@ -727,8 +727,35 @@ public static class HudPreparationTests
         Check(shown.activeInHierarchy && title.text=="优化后站位","Monster plan missing");
         row["best"]=68; view.Receive(report); hud.Paint(view);
         Check(!shown.activeInHierarchy && GameObject.Total==total,"PvE tie gave advice or allocated controls");
+        row["audit"]=JObject.Parse(@"{'wins':245,'samples':256,'draws':0,'losses':11}");
+        view.Receive(report); hud.Paint(view);
+        Check(shown.activeInHierarchy && title.text=="对照站位" && !view.Current.Better,
+              "Unpaired evidence must stay a comparison even when the initial row tied");
+        row["originalAudit"]=JObject.Parse(@"{'wins':220,'samples':256,'draws':0,'losses':36}");
+        view.Receive(report); hud.Paint(view);
+        Check(view.Current.Better && title.text=="优化后站位" && GameObject.Total==total,
+              "Paired evidence must supersede an initial tie without rebuilding controls");
         hud.Dispose();
     }
+    // Feed the bridge's actual serialized results through the same code as a fresh HUD.
+    public static string ReviewTitles(string reports)
+    {
+        var observations = new JArray();
+        var title = typeof(PveHud).GetMethod("LayoutTitle", BindingFlags.Static | BindingFlags.NonPublic);
+        foreach (JObject report in JArray.Parse(reports))
+        {
+            var view = new PveView();
+            view.Receive(report);
+            var row = view.Current;
+            Check(row != null && row.Audited && view.Status == "ready", "Missing audited row");
+            observations.Add(JObject.FromObject(new {
+                optimized = (string)title.Invoke(null,new object[] {view}) == "优化后站位",
+                rate = row.ShownRate(row.Better), samples = row.AuditTotal
+            }));
+        }
+        return observations.ToString(Newtonsoft.Json.Formatting.None);
+    }
+
     private static void CheckVerification()
     {
         var partial=JObject.Parse(@"{'wonMs':16100,'peak':2532,'maxXp':3}");

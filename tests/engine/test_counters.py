@@ -140,6 +140,14 @@ class CounterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "累计转化试剂数"):
             engine._counter_gaps(packet)
 
+    def test_stored_only_counter_uses_the_actual_container(self):
+        packet = fixture()
+        packet["templates"]["a"]["Auras"] = {"1":dict(effect(),ActiveIn="StashOnly")}
+        self.assertEqual(engine._counter_gaps(packet),{2:"缺少累计购入武器数"})
+        packet["templates"]["c"]["Auras"] = {"1":dict(effect(),ActiveIn="HandAndStash")}
+        with self.assertRaisesRegex(ValueError,"累计购入武器数"):
+            engine._counter_gaps(packet)
+
 
 if __name__ == "__main__":
     unittest.main()

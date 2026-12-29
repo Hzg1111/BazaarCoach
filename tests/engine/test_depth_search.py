@@ -36,6 +36,10 @@ class DepthSearch(unittest.TestCase):
         item = dict(id=name, name=name, tier="Gold", owner="player", type=kind,
                     section="Stash" if slot is None else "Hand", socket=f"Socket_{slot}",
                     size={1: "Small", 2: "Medium", 3: "Large"}[width], attributes={})
+        if slot is None and not skill:
+            pos = sum(self.widths[c["id"]] for c in self.state["cards"]
+                      if c["type"]=="Item" and c["section"]=="Stash")
+            item["socket"] = f"Socket_{pos}"
         self.state["cards"].append(item)
         data = self.templates[name] = {"Tiers": {"Gold": {}}, "Tags": ["Weapon"] if weapon else []}
         if effect:

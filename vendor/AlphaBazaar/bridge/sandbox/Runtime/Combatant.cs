@@ -25,26 +25,35 @@ public sealed class Inventory : IPlayerInventory
 
     public void ActivateItem(ISocketable item) { }
 
+    private bool Fits(int slot, int width)
+    {
+        if (slot < 0 || width < 1 || slot > SocketedContainer.SocketCount-width) return false;
+        for (int i = slot; i < slot+width; i++)
+            if (_container.Sockets[i] is not null) return false;
+        return true;
+    }
+
     public bool AddItem(ISocketable card, EContainerSocketId socketId, bool activateItem)
     {
         if (card is not CardInstance instance) return false;
+        int width = Math.Max(1,(int)instance.Size);
+        if (!Fits((int)socketId,width) || Cards.Contains(instance)) return false;
         instance.LeftSocketId = socketId;
-        _container.Sockets[(int)socketId] = instance;
-        // A Medium/Large card occupies its trailing sockets too, so neighbour
-        // lookups (adjacent, left-of, right-of) land on the right card.
-        int width = (int)instance.Size;
-        for (var i = 1; i < width; i++)
-        {
-            var index = (int)socketId + i;
-            if (index < SocketedContainer.SocketCount) _container.Sockets[index] = instance;
-        }
+        for (int i = 0; i < width; i++) _container.Sockets[(int)socketId+i] = instance;
         Cards.Add(instance);
         LayoutRevision++;
         CardInstance.TargetGeneration++;
         return true;
     }
 
-    public bool HasSpaceForCard(ISocketable card) => true;
+    public bool HasSpaceForCard(ISocketable card)
+    {
+        if (card is not CardInstance instance || Cards.Contains(instance)) return false;
+        int width = Math.Max(1,(int)instance.Size);
+        for (int i = 0; i <= SocketedContainer.SocketCount-width; i++)
+            if (Fits(i,width)) return true;
+        return false;
+    }
 
     public bool RemoveItem(ISocketable item)
     {

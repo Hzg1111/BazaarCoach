@@ -47,7 +47,7 @@ def estimate(day: int) -> dict:
     and a 3 XP monster give 7 XP before PvP. PvP pays 1 XP after the fight.
     At 8 XP per level, the baseline enters PvP at level day + 1.
     """
-    gains = _growth()
+    gains = card_stats.report_value("level_growth", _growth)
     day = max(1, min(day, len(gains))) if type(day) is int else 1
     hp = _START_HP + sum(gains[:day])
     return dict(day=day, level=day + 1, hp=hp, low=hp - gains[day - 1],

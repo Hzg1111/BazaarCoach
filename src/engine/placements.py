@@ -4,7 +4,6 @@ AlphaBazaar RunSim/SocketBoard.cs unlocks the middle four sockets at level 1
 and a further pair per level. PlayServer.PlayArrange and RunPhase.StashCells
 check final stash occupancy (10), including every item taken off the board.
 """
-import re
 from collections import Counter, namedtuple
 from functools import lru_cache
 from itertools import chain, combinations, islice, zip_longest
@@ -14,81 +13,12 @@ import client_text
 import count_search
 import formation
 import placement_effects
+import roster_dp
 import tempo_search
+from board_rules import Inventory, _STASH, _width, _slot, space_available
 
-
-_WIDTH = {"Small": 1, "Medium": 2, "Large": 3}
-_STASH = 10
 _TIERS = ("Bronze", "Silver", "Gold", "Diamond", "Legendary")
 _Links = namedtuple("_Links", "targets weapons ammo single edges reloads flanks bonus filtered split attack broad counts")
-
-
-def _width(card):
-    # Coach exports card.Size, already adjusted for Tiny. If only a template
-    # size is available, shrink it once, never shrink an observed size twice.
-    seen = _WIDTH.get(card.get("size"))
-    tiny = (card.get("attributes") or {}).get("Tiny", 0)
-    if seen is not None and not tiny:
-        return seen
-    base = _WIDTH.get(client_text.record(card).get("Size"))
-    if not base:
-        return seen
-    if tiny:
-        base = max(1, base - 1)
-    return min(seen, base) if seen is not None else base
-
-
-def _slot(card):
-    m = re.fullmatch(r"Socket_([0-9])", str(card.get("socket")))
-    return int(m[1]) if m else None
-
-
-def _bounds(attrs, occupied, warnings):
-    # Some Alpha snapshots also include a bit mask (120 = sockets 3..6).
-    mask = attrs.get("UnlockedSlots")
-    if type(mask) is int and 0 < mask < 1024:
-        slots = [i for i in range(10) if mask & (1 << i)]
-        if len(slots) == slots[-1] - slots[0] + 1:
-            return slots[0], slots[-1]
-    level = attrs.get("Level")
-    if type(level) is int and level >= 1:
-        return max(0, 4 - level), min(9, 5 + level)
-    warnings.append("等级未知，仅使用能从原站位和初始棋盘确认的格子")
-    # Board unlocks are symmetric. Each observed slot proves its mirror too.
-    low = min([3] + [min(i, 9 - i) for i in occupied])
-    return low, 9 - low
-
-
-def space_available(state):
-    """Use the layout generator's size and unlock rules. Never price in unknown space."""
-    selected = set(state["state"].get("selection") or [])
-    occupied, stash = set(), 0
-    hand_known = stash_known = True
-    for card in state["cards"]:
-        if (card.get("owner") != "player" or card.get("type") != "Item"
-                or card.get("id") in selected):
-            continue
-        width = _width(card)
-        if card.get("section") == "Stash":
-            stash_known &= bool(width)
-            stash += width or 0
-        elif card.get("section") == "Hand":
-            slot = _slot(card)
-            if slot is None or not width or slot + width > 10:
-                hand_known = False
-                continue
-            cells = set(range(slot, slot + width))
-            if cells & occupied:
-                hand_known = False
-            occupied.update(cells)
-    out = {"stash_free": _STASH - stash} if stash_known and stash <= _STASH else {}
-    warnings = []
-    low, high = _bounds(state["player"].get("attributes") or {}, occupied, warnings)
-    if hand_known and all(low <= i <= high for i in occupied):
-        capacity = high - low + 1
-        out.update(capacity=capacity, used=len(occupied), free=capacity - len(occupied),
-                   estimated=bool(warnings))
-    return out
 
 
 def _take(counts, i):
@@ -761,7 +691,7 @@ def _link_signature(layout, widths, links):
 
 
 def _deepen(seen, add, linked, nearby, direct, links, hand, stash, widths,
-            start, low, capacity, available, limit):
+            start, low, capacity, available, limit, bundles):
     """Extend the fixed quick prefix with new rosters and distinct trigger targets."""
     rng = Random(572)
     original = frozenset(hand)
@@ -841,7 +771,7 @@ def _deepen(seen, add, linked, nearby, direct, links, hand, stash, widths,
         orders = _rosters(keep, incoming, fill, known, links, rng)
         if fill != full:
             orders = islice(orders, min(64, 8 + len(known) // 4))
-        for order in orders:
+        for index, order in enumerate(orders):
             advance(direct)
             if len(seen) >= limit:
                 return
@@ -855,6 +785,15 @@ def _deepen(seen, add, linked, nearby, direct, links, hand, stash, widths,
                 return
             if frozenset(order) in known:
                 continue
+            # Use one of every three general roster slots for a high-value
+            # bundle. Keep the separate move and exact substitution streams.
+            if fill == full and len(seen) >= 64 and index % 3 == 0:
+                if any(offer(bundle) for bundle in bundles
+                       if sum(widths[k] for k, _ in bundle) == full
+                       and frozenset(dict(bundle)) not in known):
+                    if len(seen) >= limit:
+                        return
+                    continue
             propose(order)
             if len(seen) >= limit:
                 return
@@ -929,7 +868,7 @@ def _substitutions(layout, variants):
                 yield layout[:index] + ((other, slot),) + layout[index+1:], preferred and other == options[0]
 
 
-def generate(state, limit=64, *, enemies=(), retry=None):
+def generate(state, limit=64, *, enemies=(), retry=None, probe_leaders=None):
     """Return board placements as [instance_id, absolute_left_socket] pairs.
 
     The baseline comes first, including an empty original board. Alternatives
@@ -940,36 +879,15 @@ def generate(state, limit=64, *, enemies=(), retry=None):
     """
     if type(limit) is not int or limit < 1:
         raise ValueError("候选上限必须是正整数")
-    selected = set((state.get("state") or {}).get("selection") or [])
-    attrs = (state.get("player") or {}).get("attributes") or {}
-    warnings, original, stash, widths, occupied = [], [], [], {}, set()
-    result = dict(layouts=[], capacity=0, exhaustive=False, warnings=warnings, total=None)
-    for card in state.get("cards") or []:
-        key = card.get("id")
-        if (card.get("owner") != "player" or card.get("type") != "Item"
-                or card.get("section") not in ("Hand", "Stash") or key in selected):
-            continue
-        width = _width(card)
-        if not isinstance(key, str) or not key or key in widths or not width:
-            warnings.append("物品实例编号或尺寸不明确，暂不推算站位")
-            return result
-        widths[key] = width
-        if card["section"] == "Stash":
-            stash.append(key)
-            continue
-        slot = _slot(card)
-        if slot is None or slot + width > 10 or occupied.intersection(range(slot, slot + width)):
-            warnings.append("场上位置缺失、重叠或越界，暂不推算站位")
-            return result
-        occupied.update(range(slot, slot + width))
-        original.append((key, slot))
-    low, high = _bounds(attrs, occupied, warnings)
-    capacity = high - low + 1
-    result.update(capacity=capacity, low=low, high=high)
-    if not occupied.issubset(range(low, high + 1)) or sum(widths[k] for k in stash) > _STASH:
-        warnings.append("原站位与已知棋盘或仓库容量冲突，暂不推算站位")
+    result = dict(layouts=[], capacity=0, exhaustive=False, warnings=[], total=None)
+    try:
+        inv = Inventory(state)
+    except ValueError as exc:
+        result["warnings"].append(str(exc))
         return result
-    original.sort(key=lambda pair: pair[1])
+    warnings, original, stash, widths = inv.warnings, inv.original, inv.stash, inv.widths
+    low, high, capacity = inv.low, inv.high, inv.capacity
+    result.update(capacity=capacity, low=low, high=high, warnings=warnings)
     hand = [key for key, slot in original]
     start = original[0][1] if hand else low
     ids = hand + sorted(stash)
@@ -986,7 +904,7 @@ def generate(state, limit=64, *, enemies=(), retry=None):
         sample = 24
 
         def add(layout):
-            if not layout or len(seen) >= limit or layout in seen:
+            if not layout or len(seen) >= limit or layout in seen or not inv.legal(layout):
                 return False
             key = key_for(layout)
             if key in effects:
@@ -1013,6 +931,8 @@ def generate(state, limit=64, *, enemies=(), retry=None):
             # a pure rearrangement. Cover each replaceable card before the
             # remaining random and guided candidates compete for the budget.
             links = _links(state, ids, hand, widths)
+            bundles = roster_dp.propose(state, original, widths, low, capacity, links)
+            first_bundles = islice(bundles, 3)
             result["outputs"] = sorted(links.attack)
             unlocks = count_search.seeds(links.counts, original, _direct_swaps(original, stash, widths),
                                          stash, widths, links.attack, low, capacity, fills.start, _pack)
@@ -1026,7 +946,7 @@ def generate(state, limit=64, *, enemies=(), retry=None):
             # exact one-for-one trials ahead of repacked arrangements.
             early = chain(islice(unlocks, 3), islice(direct, sample - 10), islice(guided, 2),
                           islice(nearby, 1), islice(moves, 2), islice(nearby, 1), moves,
-                          islice(turnover, 2), direct)
+                          islice(turnover, 2), direct, first_bundles)
             streams = [
                 turnover, linked,
                 guided, guided,
@@ -1034,7 +954,7 @@ def generate(state, limit=64, *, enemies=(), retry=None):
                 _exchange(hand, stash, widths, start, low, capacity, 1, rng),
                 _exchange(hand, stash, widths, start, low, capacity, 2, rng),
                 _draw(ids, widths, low, capacity, [available[-1]], sample, rng),
-                _draw(hand, widths, low, capacity, [len(occupied)], sample, rng),
+                _draw(hand, widths, low, capacity, [inv.hand_used], sample, rng),
                 all_layouts,
             ]
             remaining = chain(early, _round_robin(streams))
@@ -1054,9 +974,19 @@ def generate(state, limit=64, *, enemies=(), retry=None):
                     add(layout)
             for layout in islice(unlocks, 8):
                 add(layout)
+            # A full set of same-slot swaps may consume all quick slots.
+            # Include joint exchanges in the discovery prefix in that case.
+            if len(seen) < limit:
+                for layout in first_bundles:
+                    add(layout)
             _deepen(seen, add, linked, nearby, direct, links, hand, stash, widths,
-                    start, low, capacity, available, limit)
+                    start, low, capacity, available, limit, bundles)
             if total <= limit:
+                # Lower tiers fill any unused suffix with single moves in
+                # weave(). Finish that same suffix before exhaustive fill.
+                directional, near = tempo_search.sources(state, original)
+                for layout in tempo_search.local_moves(original, widths, low, high, directional, near):
+                    add(layout)
                 for layout in _draw(ids, widths, low, capacity, available, limit, rng):
                     add(layout)
         if variants:
@@ -1065,6 +995,8 @@ def generate(state, limit=64, *, enemies=(), retry=None):
             indexed = {}
             candidates = {}
             def include(layout):
+                if not inv.legal(layout):
+                    return None
                 key = key_for(layout)
                 if key not in indexed and len(candidates) < limit:
                     indexed[key] = len(candidates)
@@ -1083,6 +1015,12 @@ def generate(state, limit=64, *, enemies=(), retry=None):
                     break
             seen = candidates
         seen = tempo_search.weave(state, original, widths, seen, key_for, limit, result)
+        if probe_leaders and stash and total > 512 and tempo_search.has_room(seen):
+            prefix = list(islice(seen, tempo_search.PREFIX))
+            starts = probe_leaders(prefix)
+            seen, changed = tempo_search.expand(
+                seen, key_for, [prefix[i] for i in starts], widths, low, high, links, legal=inv.legal)
+            result["expanded"] = changed
         if variants:
             # Variants must not push required same-roster moves out of the
             # budget. Re-index peers after interleaving the two streams.

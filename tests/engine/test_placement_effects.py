@@ -41,6 +41,17 @@ class PlacementEffects(unittest.TestCase):
         key = fx.make_key(self.state, self.widths, enemies)
         return lambda order: key(_pack(order, self.widths, 0))
 
+    def test_opening_and_reactive_effect_order_without_cooldowns(self):
+        for n in "abc":
+            self.add(n)
+        for kind in ("TTriggerOnFightStarted","TTriggerOnItemUsed"):
+            for n,action in (("a","TActionPlayerShieldApply"),("b","TActionPlayerDamage")):
+                self.templates[n]["Abilities"] = {"0":{"Priority":"Medium","Trigger":{"$type":kind},
+                    "Action":{"$type":action}}}
+            key = self.compile()
+            self.assertNotEqual(key("abc"),key("bac"))
+            self.assertEqual(key("abc"),key("acb"))
+
     def test_shrimp_board_random_whole_hand_and_order_sensitive_haste(self):
         # Langxian, Zoarcid, Cannon, Astrolabe, Pop Snappers, Mantis Shrimp, Flint Stones.
         self.add("l", width=2, cooldown=8000)

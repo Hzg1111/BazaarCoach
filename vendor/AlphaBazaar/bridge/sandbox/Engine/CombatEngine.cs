@@ -251,6 +251,7 @@ public sealed partial class CombatEngine
     private int _sandstormNextTickMs;
     private int _lastBurnMs;
     private int _lastPoisonMs;
+    private int _lastRegenMs;
 
     private readonly Dictionary<string, long> _outPlayer = new();
     private readonly Dictionary<string, long> _outOpponent = new();
@@ -281,6 +282,10 @@ public sealed partial class CombatEngine
 
     public CombatEngine(RunContext run, CombatRules rules, int seed = 12345)
     {
+        if (rules.FrameMs <= 0 || rules.BurnIntervalMs <= 0 || rules.PoisonIntervalMs <= 0 ||
+            rules.RegenIntervalMs <= 0 || rules.MulticastDelayMs < rules.FrameMs ||
+            rules.MulticastDelayMs % rules.FrameMs != 0)
+            throw new ArgumentOutOfRangeException(nameof(rules), "Invalid combat clock or multicast delay");
         _run = run;
         _rules = rules;
         _player = run.Player;
@@ -307,7 +312,9 @@ public sealed partial class CombatEngine
     // Offline timing probes still capture interactions even in summary mode.
     internal bool CaptureInteractions { get; init; } = true;
 
-    public CombatResult Run()
+    // Same instant for a board preview and for a fight: both sides have
+    // effects and full ammunition, but no fight-start action has fired yet.
+    internal void PrepareOpening()
     {
         AttachPlayerEffects();
         foreach (var card in AllCards()) card.CooldownProgressMs = 0;
@@ -319,6 +326,7 @@ public sealed partial class CombatEngine
         // first periodic pass; later ticks stay on the global 500/1000ms clocks.
         _lastBurnMs = -_rules.BurnIntervalMs;
         _lastPoisonMs = -_rules.PoisonIntervalMs;
+        _lastRegenMs = -_rules.RegenIntervalMs;
 
         _inFight = true;
         _player.AuraHealthMaxApplied = _opponent.AuraHealthMaxApplied = 0;
@@ -339,6 +347,11 @@ public sealed partial class CombatEngine
         // OnFightStarted may read an ammo-scaled stat before frame 0.
         if (refilled) RebuildAuras();
         OpeningOpponentHealth = _opponent.Health;
+    }
+
+    public CombatResult Run()
+    {
+        PrepareOpening();
         if (!_rules.SummaryOnly) InitializeCardCheckpointState();
         // "At the start of each fight" can be limited to monster fights (CombatType PVE): Silver
         // Stake triples its damage against monsters only, and live, in a PvP, it hit for its
@@ -896,7 +909,7 @@ public sealed partial class CombatEngine
         foreach (var source in roster)
         {
             if (cacheable) _auraSourcesAt[i++] = (source.StructuralRevision, source.State);
-            if (source.State == ECardState.Disabled) continue;
+            if (source.State is ECardState.Disabled or ECardState.Transformed) continue;
             foreach (var aura in source.GetActiveAuras())
             {
                 if (!WorksHere(source, aura.ActiveIn) || DisplayOnly(aura)) continue;
@@ -1201,7 +1214,10 @@ public sealed partial class CombatEngine
     {
         if (_stateAuras.Count == 0) return;
         List<int>? previous = null;
-        for (var pass = 0; pass < 8; pass++)
+        // Leave room for a whole chain of dependent sockets and one
+        // confirmation pass. Oscillation is not a valid opening state.
+        int limit = Math.Max(8, _stateAuras.Count + 1);
+        for (var pass = 0; pass < limit; pass++)
         {
             var active = new List<int>();
             for (var i = 0; i < _stateAuras.Count; i++)
@@ -1219,6 +1235,7 @@ public sealed partial class CombatEngine
             foreach (var i in active) ApplyAura(_stateAuras[i].Source, _stateAuras[i].Aura);
             previous = active;
         }
+        _coverage.Unsupported("aura:unsettledState");
     }
 
     private static bool WritesCustom(TCardAura aura)
@@ -1634,12 +1651,14 @@ public sealed partial class CombatEngine
         // phase for a status that might be applied in the destination frame.
         var burn = _rules.BurnIntervalMs;
         var poison = _rules.PoisonIntervalMs;
-        if (burn <= 0 || poison <= 0 || burn % step != 0 || poison % step != 0) return;
+        var regen = _rules.RegenIntervalMs;
+        if (burn % step != 0 || poison % step != 0 || regen % step != 0) return;
         if (_player.Burn > 0 || _opponent.Burn > 0)
             boundary = Math.Min(boundary, _lastBurnMs + burn);
-        if (_player.Poison > 0 || _opponent.Poison > 0 ||
-            _player.EffectiveRegen > 0 || _opponent.EffectiveRegen > 0)
+        if (_player.Poison > 0 || _opponent.Poison > 0)
             boundary = Math.Min(boundary, _lastPoisonMs + poison);
+        if (_player.EffectiveRegen > 0 || _opponent.EffectiveRegen > 0)
+            boundary = Math.Min(boundary, _lastRegenMs + regen);
         var frames = (boundary - _nowMs) / step;
         if (frames < 1) return;
 
@@ -1694,6 +1713,7 @@ public sealed partial class CombatEngine
         _nowMs += delta;
         _lastBurnMs += ((_nowMs - 1 - _lastBurnMs) / burn) * burn;
         _lastPoisonMs += ((_nowMs - 1 - _lastPoisonMs) / poison) * poison;
+        _lastRegenMs += ((_nowMs - 1 - _lastRegenMs) / regen) * regen;
     }
 
     private static bool BoundStatus(CardInstance card, ECardAttributeType type, int value, int step, ref int frames)
@@ -1996,9 +2016,19 @@ public sealed partial class CombatEngine
         // One activation, however many casts: "use" (and the server's UseCount) counts each
         // cast, reference UsageCount counts this.
         if (CaptureInteractions) Record("activate", OwnerOf(card), multicast, card.Name, card);
+        if (multicast <= 1) return;
+        int delay = _rules.MulticastDelayMs;
+        if ((long)first.DueMs + (long)(multicast - 1) * delay > int.MaxValue)
+        {
+            _coverage.Unsupported("multicast:timeOverflow", card.Name);
+            return;
+        }
+        // A shot exactly at the horizon can still prepare an Immediate
+        // effect one frame earlier. Later shots can never be observed.
+        multicast = Math.Min(multicast, 1 + (_rules.MaxCombatMs - first.DueMs) / delay);
         for (var cast = 1; cast < multicast; cast++)
             _scheduledUses.Add(new ScheduledUse(
-                card, first.DueMs + cast * _rules.MulticastDelayMs, ++_nextUseId));
+                card, first.DueMs + cast * delay, ++_nextUseId));
     }
 
     private void BeginUse(ScheduledUse use)
@@ -2072,14 +2102,14 @@ public sealed partial class CombatEngine
         finally { _forceUseDepth--; }
     }
 
-    /// <summary>
-    /// A use raised from inside the frame rather than by a cooldown. It resolves
-    /// immediately as its own one-card batch: the effect that raised it is already
-    /// executing, so it cannot be made to wait for a queue that is already draining.
-    /// </summary>
+    /// <summary>A forced cast can be booked after the frame's usual preparation
+    /// pass. Prepare it now so before-use listeners and Immediate gates see
+    /// exactly one booking, using the same use ID as the next frame's cast.</summary>
     private void FireCard(CardInstance card)
     {
+        int before = _scheduledUses.Count;
         ScheduleUse(card);
+        if (_scheduledUses.Count != before) PrepareNextFrameUses();
     }
 
     // ---------------- damage over time ----------------
@@ -2121,17 +2151,23 @@ public sealed partial class CombatEngine
             }
         }
 
-        if (_nowMs - _lastPoisonMs < _rules.PoisonIntervalMs) return;
-        _lastPoisonMs = _nowMs;
+        bool poisonDue = _nowMs - _lastPoisonMs >= _rules.PoisonIntervalMs;
+        bool regenDue = _nowMs - _lastRegenMs >= _rules.RegenIntervalMs;
+        if (!poisonDue && !regenDue) return;
+        if (poisonDue) _lastPoisonMs = _nowMs;
+        if (regenDue) _lastRegenMs = _nowMs;
         for (int i = 0; i < 2; i++)
         {
             var side = i == 0 ? _player : _opponent;
-            // Poison bypasses shield and is emitted independently even when
-            // regeneration in the same frame offsets some or all of the loss.
-            if (side.Poison > 0)
-                ApplyUnblockable(side, side.Poison, "poison", EnemyOf(side));
+            if (poisonDue && side.Poison > 0)
+            {
+                if (_rules.PoisonBypassesShield)
+                    ApplyUnblockable(side, side.Poison, "poison", EnemyOf(side));
+                else
+                    DealDamage(side, side.Poison, "poison", EnemyOf(side));
+            }
             // Regeneration is not a heal: it does not cleanse burn or poison.
-            if (side.EffectiveRegen > 0)
+            if (regenDue && side.EffectiveRegen > 0)
                 Heal(side, side.EffectiveRegen, "regen", cleanses: false);
         }
     }
@@ -2448,7 +2484,12 @@ public sealed partial class CombatEngine
         // a second "no Tempo income" mode -- starving the pool would silently turn
         // every upgrade off instead.
         if (!_rules.TempoEnabled) return true;
-        if (cost is not TActionCostPlayerAttribute attribute) return true;
+        if (cost is null) return true;
+        if (cost is not TActionCostPlayerAttribute attribute)
+        {
+            _coverage.Unsupported("cost:" + cost.GetType().Name, host.Name);
+            return false;
+        }
 
         var owner = OwnerOf(host);
         var price = Whole(ResolveValue(attribute.Value, host));
@@ -2478,8 +2519,8 @@ public sealed partial class CombatEngine
     // ---------------- crit ----------------
 
     /// <summary>
-    /// One roll per use of a card, not per target: a multicast or multi-target
-    /// weapon crits as a whole. CritChance above 100 is a guaranteed crit rather
+    /// One roll per cast. A multicast books separate uses; multiple targets of
+    /// the same cast share its roll. CritChance above 100 is a guaranteed crit rather
     /// than a second roll, which is how a 175% roll on a Deadly board behaves.
     ///
     /// The roll consumes the seeded RNG, so a run stays reproducible for a given
@@ -2598,7 +2639,7 @@ public sealed partial class CombatEngine
         }
     }
 
-    /// <summary>Damage that skips the shield pool: burn (already halved) and poison.</summary>
+    /// <summary>Poison damage when the active rule bypasses the shield pool.</summary>
     private void ApplyUnblockable(Combatant victim, int amount, string source, Combatant dealer)
     {
         if (amount <= 0) return;
@@ -3413,15 +3454,16 @@ public sealed partial class CombatEngine
         var subject = shape.Subject?.GetValue(trigger);
         bool subjectMatches;
         if (trigger is (TTriggerOnCardDisabled or TTriggerOnCardPerformedDestruction)
-            && scope.SubjectCard is { State: ECardState.Disabled } broken
+            && scope.SubjectCard is { State: ECardState.Disabled or ECardState.Transformed } broken
             && subject is TTargetCardSection)
         {
             // Section queries omit disabled items. The victim (or a self-destructing
             // source) still belonged to its side at the instant of destruction.
             // Restore it only for this subject query, never for gates or actions.
+            var previous = broken.State;
             broken.State = ECardState.Alive;
             try { subjectMatches = FilterMatches(subject, listener, broken, null); }
-            finally { broken.State = ECardState.Disabled; }
+            finally { broken.State = previous; }
         }
         else subjectMatches = FilterMatches(subject, listener, scope.SubjectCard, scope.SubjectPlayer);
         return subjectMatches
@@ -3446,8 +3488,14 @@ public sealed partial class CombatEngine
             null => true,
             TTargetCardBase wanted => card is not null && SubjectMatches(wanted, listener, card),
             TTargetPlayerBase wanted => player is not null && PlayerTargetMatches(wanted, listener, player),
-            _ => true,
+            _ => UnknownFilter(filter, listener),
         };
+
+    private bool UnknownFilter(object filter, CardInstance listener)
+    {
+        _coverage.Unsupported("triggerFilter:" + filter.GetType().Name, listener.Name);
+        return false;
+    }
 
     /// <summary>
     /// The filters that are plain fields rather than targeting queries. Only
@@ -3612,6 +3660,8 @@ public sealed partial class CombatEngine
                                       int before, int after, CardInstance? source)
     {
         if (before == after) return;
+        if (type == EPlayerAttributeType.Health && before <= 0 && after > 0)
+            _deathAnnounced.Remove(side);
         if (TrackOpponentLoss && type == EPlayerAttributeType.Health &&
             ReferenceEquals(side, _opponent) && after < before)
         {
@@ -3814,18 +3864,23 @@ public sealed partial class CombatEngine
     private void AnnounceDeaths(bool protectTarget)
     {
         if (_deathAnnounced.Count == 0 && !_player.IsDead && !_opponent.IsDead) return;
-        for (var i = 0; i < 2; i++)
+        // An opponent's death listener may kill a player already checked.
+        // A revive re-arms its side at the actual health transition, even
+        // when another lethal hit follows before the next end-of-frame pass.
+        for (int pass = 0; pass < 16; pass++)
         {
-            var side = i == 0 ? _player : _opponent;
-            // A player's own death/revive listener can damage the target too.
-            if (protectTarget && ReferenceEquals(side, _opponent) && side.IsDead) side.Health = 1;
-            if (!side.IsDead) { _deathAnnounced.Remove(side); continue; }
-            if (!_deathAnnounced.Add(side)) continue;
-            // Death listeners must resolve before the frame-end winner check so
-            // revive actions can bring the side back into the fight.
-            Notify<TTriggerOnPlayerDied>(
-                new TriggerScope { SubjectPlayer = side }, delayed: false);
+            for (int i = 0; i < 2; i++)
+            {
+                var side = i == 0 ? _player : _opponent;
+                if (protectTarget && i == 1 && side.IsDead) side.Health = 1;
+                if (!side.IsDead) { _deathAnnounced.Remove(side); continue; }
+                if (!_deathAnnounced.Add(side)) continue;
+                Notify<TTriggerOnPlayerDied>(new TriggerScope { SubjectPlayer = side }, delayed: false);
+            }
+            if ((!_player.IsDead || _deathAnnounced.Contains(_player)) &&
+                (!_opponent.IsDead || _deathAnnounced.Contains(_opponent))) return;
         }
+        _coverage.Unsupported("death:reactionLimit");
     }
 
     /// <summary>
@@ -4153,6 +4208,7 @@ public sealed partial class CombatEngine
         if (card.State != ECardState.Alive) return false;
 
         card.State = ECardState.Transformed;
+        AbilitiesChanged();
         Record("destroy", OwnerOf(card), 0, card.Name, card);
         return true;
     }
@@ -4195,7 +4251,7 @@ public sealed partial class CombatEngine
     /// truncated that was 0, and Great Eagle's "Flying weapons deal x1.5" was x1 (x2 while the
     /// factor was rounded, before 10-19).
     /// </summary>
-    internal static int ModifierDelta(EAttributeModifierOperation operation, int current, float value) => operation switch
+    internal int ModifierDelta(EAttributeModifierOperation operation, int current, float value) => operation switch
     {
         EAttributeModifierOperation.Add => Whole(value),
         EAttributeModifierOperation.Subtract => -Whole(value),
@@ -4206,8 +4262,14 @@ public sealed partial class CombatEngine
         // single-precision 40 x 0.01 = 0.39999998: taken as it is, 8730 x it is 3491.9998 and Belt's board lost a point, so
         // it is rounded to six places first.
         EAttributeModifierOperation.AdditiveMultiply => (int)Math.Floor(current * Math.Round((double)value, 6) + 1e-6),
-        _ => 0,
+        _ => UnknownModifier(operation),
     };
+
+    private int UnknownModifier(EAttributeModifierOperation operation)
+    {
+        _coverage.Unsupported("modifier:" + operation);
+        return 0;
+    }
 
     /// <summary>
     /// A card-attribute reference without a Target reads the card being changed, not the

@@ -210,7 +210,7 @@ internal sealed partial class PveHud
         var row=v.Current;
         if(v.Stale) return "调整前战报";
         if(v.Adjusting || v.TargetPending) return "预览站位";
-        if(!v.IsFormation) return row.Better?"优化后站位":"当前站位";
+        if(!v.IsFormation) return row.Better?"优化后站位":row.HasPlan?"对照站位":"当前站位";
         if(row.Layout!=null?!row.Layout.Changed:row.Number==1) return "当前站位";
         return row.Recommended?"优化后站位":"对照站位";
     }
@@ -219,7 +219,7 @@ internal sealed partial class PveHud
     {
         var r=view.Current;
         bool show=ready && r!=null && r.Layout!=null &&
-            (view.IsFormation ? r.Damage>=0 && r.Samples>0 : r.Better);
+            (view.IsFormation ? r.Damage>=0 && r.Samples>0 : r.HasPlan);
         shownLayout=show?r.Layout:null;
         inspected=null;
         thumbnails.BeginBoard();

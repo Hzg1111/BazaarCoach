@@ -253,15 +253,19 @@ function Get-HostPlugin {
     return $hosts[0].Path
 }
 
-function Invoke-HealthCheck {
+function Invoke-HealthCheck([string]$EngineRoot = $app) {
     $previousEncoding = [Console]::OutputEncoding
     try {
         [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-        $output = & "$app\runtime\python\python.exe" -E -s -B -X utf8 "$app\engine\healthcheck.py"
+        $output = & "$EngineRoot\runtime\python\python.exe" -E -s -B -X utf8 "$EngineRoot\engine\healthcheck.py" --game $gameRoot
         $healthCode = $LASTEXITCODE
     } finally { [Console]::OutputEncoding = $previousEncoding }
+    if ($healthCode -ne 0) {
+        $output | Select-Object -SkipLast 1 | ForEach-Object { Write-Host $_ }
+        $last = $output | Select-Object -Last 1
+        throw "离线战斗自检失败（Python 退出码 $healthCode）。$last"
+    }
     foreach ($line in $output) { Write-Host $line }
-    if ($healthCode -ne 0) { throw "离线战斗引擎自检失败，退出码 $healthCode" }
 }
 
 function Get-InstalledState {
@@ -310,6 +314,79 @@ function Clear-EmptyStage([string]$Backup,[bool]$FirstInstall) {
     } catch { Write-Warning "安装成功，可保留暂存目录 $Backup" }
 }
 
+function Move-CoachEntry([string]$From, [string]$To, [switch]$Folder) {
+    # A scanner or a just-exited child can transiently hold a handle.
+    # These moves are on one volume and must never overwrite another file.
+    $delays = @(100, 200, 400, 800, 1200)
+    for ($n = 0; ; $n++) {
+        try {
+            if ($Folder) { [IO.Directory]::Move($From,$To) }
+            else { [IO.File]::Move($From,$To) }
+            return
+        } catch {
+            $cause = $_.Exception.GetBaseException()
+            if ($n -ge $delays.Count -or ($cause.HResult -band 0xffff) -notin 5,32,33) { throw }
+            Start-Sleep -Milliseconds $delays[$n]
+        }
+    }
+}
+
+function Restore-CoachInstall {
+    # Undo only successful moves from this transaction. Never activate a DLL
+    # next to a different version's engine, even when a handle stays locked.
+    $errors = [Collections.Generic.List[string]]::new()
+    $dllClear = !$newDll
+    $appClear = !$newApp
+    $appRestored = !$oldApp
+    if ($newDll) {
+        try {
+            Move-CoachEntry $target "$backup\rejected.dll"
+            $dllClear = $true
+        } catch { $errors.Add("移出新 DLL 失败：$($_.Exception.GetBaseException().Message)") }
+    }
+    if ($newApp -and $dllClear) {
+        try {
+            Move-CoachEntry $app "$backup\rejected" -Folder
+            $appClear = $true
+        } catch { $errors.Add("移出新引擎失败：$($_.Exception.GetBaseException().Message)") }
+    }
+    if ($oldApp -and $appClear -and $dllClear) {
+        try {
+            Move-CoachEntry "$backup\BazaarCoach" $app -Folder
+            $appRestored = $true
+        } catch { $errors.Add("恢复旧引擎失败：$($_.Exception.GetBaseException().Message)") }
+    }
+    if ($oldDll -and $dllClear -and $appClear -and $appRestored) {
+        try {
+            Move-CoachEntry "$backup\BazaarCoach.dll" $target
+        } catch { $errors.Add("恢复旧 DLL 失败：$($_.Exception.GetBaseException().Message)") }
+    }
+    # Verify the actual pair, including cases where the old engine never moved.
+    try {
+        if ($previous -eq 'Installed') { Assert-InstalledFiles $installed }
+        elseif ($previous -eq 'Legacy') {
+            if ([IO.Directory]::Exists($app) -or (Get-Sha256 $target) -ne $legacyHash) {
+                throw '单 DLL 旧版未恢复。'
+            }
+        } elseif ([IO.Directory]::Exists($app) -or [IO.File]::Exists($target)) {
+            throw '初次安装留下了未完成的文件。'
+        }
+    } catch { $errors.Add("回滚后校验失败：$($_.Exception.GetBaseException().Message)") }
+    if ($errors.Count) {
+        $dllState = if ([IO.File]::Exists($target)) { '存在' } else { '缺失' }
+        $appState = if ([IO.Directory]::Exists($app)) { '存在' } else { '缺失' }
+        $guide = "先退出游戏并解除目录占用。请保留 $backup 。"
+        if ($previous -eq 'Installed') {
+            $guide += "从该备份恢复 BazaarCoach 文件夹到 BepInEx，再恢复 BazaarCoach.dll 到 BepInEx\plugins；已恢复的部分不要重复移动。目标非空时先移开冲突项，切勿混用版本。"
+        } elseif ($previous -eq 'Legacy') {
+            $guide += "移开本次新增的助手目录，再将备份中的旧 DLL 恢复到 BepInEx\plugins。"
+        } else {
+            $guide += "核对并移开本次新增的助手文件后重新安装。"
+        }
+        throw "回滚未完成（DLL $dllState，引擎 $appState）。$($errors -join ' ') $guide 运行 Check.cmd 核实后再启动游戏。"
+    }
+}
+
 function Invoke-Installation {
     $previous = Get-InstalledState
     if ($Action -eq 'Uninstall' -and $previous -eq 'Absent') { Write-Host '未安装 BazaarCoach，无需移除。'; return }
@@ -344,29 +421,44 @@ function Invoke-Installation {
     $backup = New-BackupDirectory
     $stage = "$backup\new"
     $oldDll = $oldApp = $newApp = $newDll = $false
+    $phase = '准备'
     try {
         if ($Action -eq 'Install') {
+            $phase = '暂存校验'
             New-StagedCopy $entries $stage
             Assert-PluginFile "$stage\plugins\BazaarCoach.dll" "$stage\BazaarCoach"
+            $phase = '暂存引擎自检'
+            Write-Host '正在暂存目录试运行新版引擎，尚未替换原安装…'
+            Invoke-HealthCheck "$stage\BazaarCoach"
+            # Prove the tested directory can be renamed before touching the
+            # previous installation. No child processes run during activation.
+            Move-CoachEntry "$stage\BazaarCoach" "$stage\ready" -Folder
+            if ((Get-Sha256 $bppDll) -ne $bppDigest) { throw 'BPP 在自检期间发生更新，请稍后重试。' }
         }
+        $phase = '切换前检查'
         Assert-GameStopped
         if ($previous -ne 'Absent') {
-            [IO.File]::Move($target,"$backup\BazaarCoach.dll")
+            $phase = '备份原 DLL'
+            Move-CoachEntry $target "$backup\BazaarCoach.dll"
             $oldDll = $true
         }
         if ($previous -eq 'Installed') {
-            [IO.Directory]::Move($app,"$backup\BazaarCoach")
+            $phase = '备份原引擎'
+            Move-CoachEntry $app "$backup\BazaarCoach" -Folder
             $oldApp = $true
         }
         if ($Action -eq 'Install') {
-            [IO.Directory]::Move("$stage\BazaarCoach",$app)
+            $phase = '启用新引擎'
+            Move-CoachEntry "$stage\ready" $app -Folder
             $newApp = $true
-            Invoke-HealthCheck
             Assert-GameStopped
             if ((Get-Sha256 $bppDll) -ne $bppDigest) { throw 'BPP 在安装过程中发生更新，请稍后重试。' }
-            [IO.File]::Move("$stage\plugins\BazaarCoach.dll",$target)
+            $phase = '启用新 DLL'
+            Move-CoachEntry "$stage\plugins\BazaarCoach.dll" $target
             $newDll = $true
-            if ((Get-Sha256 $target) -ne $entries[$pluginName]) { throw '插件写入后校验失败。' }
+            $phase = '最终文件校验'
+            Assert-InstalledFiles $entries
+            Assert-PluginFile $target $app
             Clear-EmptyStage $backup (!$oldDll)
             Write-Host '安装完成。通过 Steam 进入对局，默认按 F9 打开模拟。'
         } else {
@@ -374,14 +466,13 @@ function Invoke-Installation {
         }
         if ($oldDll) { Write-Host "备份目录 $backup" }
     } catch {
-        $reason = $_.Exception.Message
-        try {
-            if ($newDll) { [IO.File]::Move($target,"$backup\rejected.dll") }
-            if ($newApp) { [IO.Directory]::Move($app,"$backup\rejected") }
-            if ($oldApp) { [IO.Directory]::Move("$backup\BazaarCoach",$app) }
-            if ($oldDll) { [IO.File]::Move("$backup\BazaarCoach.dll",$target) }
-        } catch { throw "操作失败且回滚未完成。请保留备份 $backup。$reason $($_.Exception.Message)" }
-        throw "操作未完成，已保留原安装状态。$reason 暂存目录 $backup"
+        $reason = "[$phase] $($_.Exception.Message)"
+        if (!$oldDll -and !$oldApp -and !$newDll -and !$newApp) {
+            throw "$reason 原安装未改动。暂存目录 $backup"
+        }
+        try { Restore-CoachInstall }
+        catch { throw "$reason $($_.Exception.Message)" }
+        throw "$reason 已回滚并核实原安装状态。暂存目录 $backup"
     }
 }
 

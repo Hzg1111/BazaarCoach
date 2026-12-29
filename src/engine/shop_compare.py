@@ -27,24 +27,45 @@ def offers(state):
     return [items[k] for k in page["selection"] if k in items and priced(items[k])]
 
 
+def _sale(card, template, prices):
+    # client_text._tier_data deliberately discards commerce fields. Use the
+    # raw tier chain, including an explicit zero inherited by a higher tier.
+    default = prices.get(template.get("Size") or card["size"],{}).get(card["tier"])
+    value = default
+    tiers = template.get("Tiers") or {}
+    for tier in card_stats._TIERS:
+        attrs = (tiers.get(tier) or {}).get("Attributes") or {}
+        value = attrs.get("SellPrice",value)
+        if tier==card["tier"]:
+            break
+    enchant = (template.get("Enchantments") or {}).get(card.get("enchant")) or {}
+    return (enchant.get("Attributes") or {}).get("SellPrice",value)
+
+
 def purchase(state, cart, prices):
+    ids = [c["id"] for c in cart]
+    if (not ids or len(ids)!=len(set(ids)) or not set(ids).issubset(state["state"]["selection"])
+            or any(type(c["attributes"].get("BuyPrice")) is not int or c["attributes"]["BuyPrice"]<=0 for c in cart)):
+        return None
+    try:
+        inv = placements.Inventory(state,check_locks=False)
+    except ValueError:
+        return None
     cost = sum(c["attributes"]["BuyPrice"] for c in cart)
     gold = state["player"]["attributes"].get("Gold")
     if type(gold) is not int or gold < cost:
         return None
     frame = deepcopy(state)
     attrs = frame["player"]["attributes"]
+    # The overlay is local to this hypothetical transaction. Calibration sees
+    # the original counters and inventory, fights see the post-purchase values.
+    frame["_purchase"] = dict(ids=ids, before={k:attrs[k] for k in ("Gold","GoldSpent","Custom_4")
+                                             if type(attrs.get(k)) is int})
     attrs["Gold"] -= cost
     if "GoldSpent" in attrs:
         attrs["GoldSpent"] += cost
     stock = {c["id"]: c for c in frame["cards"]}
-    occupied = set()
-    for c in stock.values():
-        if c.get("owner") == "player" and c.get("section") == "Stash" and c["type"] == "Item":
-            start, width = placements._slot(c), placements._width(c)
-            if start is None or not width:
-                return None
-            occupied.update(range(start, start+width))
+    occupied = {slot for slot in range(10) if inv.reserve & (1 << slot)}
     # Larger cards first. Never sell anything to invent room for a purchase.
     for original in sorted(cart, key=placements._width, reverse=True):
         c = stock[original["id"]]
@@ -57,11 +78,15 @@ def purchase(state, cart, prices):
         c.update(owner="player", section="Stash", socket=f"Socket_{slot}")
         a = c["attributes"]
         a.pop("BuyPrice")
-        price = prices.get(c["size"], {}).get(c["tier"])
-        if type(price) is not int:
-            return None
-        a.setdefault("SellPrice", price)
-        if "Weapon" in c.get("tags", ()) and "Custom_4" in attrs:
+        data = client_text.record(c) or {}
+        if "SellPrice" not in a:
+            # This hint is for search only. Let TierResolver recover the
+            # combat value from the printed size, tier chain and enchantment.
+            price = _sale(c,data,prices)
+            if type(price) is int:
+                a["SellPrice"] = price
+                c["_estimatedSale"] = True
+        if "Weapon" in (c.get("tags") or data.get("Tags") or ()) and "Custom_4" in attrs:
             attrs["Custom_4"] += 1
     return frame
 
@@ -69,11 +94,9 @@ def purchase(state, cart, prices):
 def candidates(frame, cart, seeds, enemies, cap):
     """Always try the purchase itself, including both orders of a two-card buy."""
     need = [c["id"] for c in cart]
+    inv = placements.Inventory(frame)
     search = placements.generate(frame, limit=max(64, cap*3), enemies=enemies)
-    low, high = search["low"], search["high"]
-    widths = {c["id"]:placements._width(c) for c in frame["cards"]
-              if c["type"]=="Item" and c.get("owner")=="player" and c["section"] in ("Hand","Stash")
-              and c["id"] not in frame["state"]["selection"]}
+    low, high, widths = inv.low, inv.high, inv.widths
     key = placement_effects.make_key(frame,widths,enemies)
     space = sum(widths.values())
     cost = sum(widths[k] for k in need)
@@ -98,6 +121,8 @@ def candidates(frame, cart, seeds, enemies, cap):
     boards, seen = [seeds[0]], set()
     direct = placements._round_robin([changes(seed) for seed in seeds])
     for board in placements._round_robin([direct,filled()]):
+        if not inv.legal(board):
+            continue
         signature = key(board)
         if signature in seen:
             continue
@@ -108,13 +133,19 @@ def candidates(frame, cart, seeds, enemies, cap):
     return boards
 
 
-def evaluate(frame, boards, enemies, hp, samples, seed, current, *, buying):
+def evaluate(frame, boards, enemies, hp, samples, seed, current, *, buying, calibration=None,
+             original_opening=None):
     """Same held-out trials and reference enemies for free and paid finalists."""
     notes = []
     packet = battle_engine.request(frame, boards, deepcopy(enemies), notes)
+    if calibration:
+        calibration.prepare(packet,notes)
     battle_engine.add_training_target(packet,dict(hero_hp.estimate(frame["run"]["day"]),hp=hp))
     target = len(enemies)
+    dependent = health_effects.dependent_layouts(packet)
     with battle_engine.worker(packet,notes,timeout=55) as execute:
+        if calibration:
+            calibration.remember(packet,execute)
         def run(batch):
             if current and not current():
                 raise battle_engine.Superseded("局面已变化")
@@ -125,8 +156,7 @@ def evaluate(frame, boards, enemies, hp, samples, seed, current, *, buying):
             if not final:
                 args["previewHp"] = hp*2
             rows = run(args)
-            ranking._profiles(rows,hp,n,dependent=health_effects.dependent_layouts(packet),
-                              run=run,seed=start)
+            ranking._profiles(rows,hp,n,dependent=dependent,run=run,seed=start)
             return [r for r in rows if ranking.valid(r) and not r["storm"] and "profile_ms" in r]
         if buying:
             trials = score(range(1,len(boards)),2,seed,False)
@@ -151,11 +181,15 @@ def evaluate(frame, boards, enemies, hp, samples, seed, current, *, buying):
             r["lostControl"] = tempo_search.lost_control(controls, boards[0], boards[i])
             r["uncertain"] = bool(notes)
             valid.append(r)
+        if not buying and valid and original_opening is not None:
+            original_opening.update(simulation._opening_stats(execute, [0]).get(0, {}))
         if buying and valid:
             _,items = simulation._board_items(frame, boards)
             groups = [dict(fast=dict(id=r["layout"])) for r in valid]
             displays = simulation._display_layouts(boards,items,dict(groups=groups),[])
-            simulation._opening_changes(displays,execute)
+            # A stored purchase can already buff the first board. Only the
+            # unmodified, free session describes the real pre-purchase state.
+            simulation._opening_changes(displays, execute, original=original_opening or {})
             for r in valid:
                 r["cards"]=displays[r["layout"]]
         return valid
@@ -192,7 +226,10 @@ def compare(state,result,hp,current,layout):
                 carts.append((cart,frame))
     if not carts:
         return None
-    free = evaluate(state,seeds,enemies,hp,samples,seed,current,buying=False)
+    calibration = result.get("_fit") or battle_engine.Calibration()
+    opening = {}
+    free = evaluate(state,seeds,enemies,hp,samples,seed,current,buying=False,
+                    calibration=calibration,original_opening=opening)
     if not free or free[0]["layout"] != 0:
         return None
     def tradeoff(r):
@@ -218,7 +255,8 @@ def compare(state,result,hp,current,layout):
         if len(boards)<2:
             continue
         tests+=len(boards)-1
-        choices=evaluate(frame,boards,enemies,hp,samples,seed,current,buying=True)
+        choices=evaluate(frame,boards,enemies,hp,samples,seed,current,buying=True,
+                         calibration=calibration,original_opening=opening)
         if not choices:
             continue
         def qualifies(r):

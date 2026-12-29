@@ -24,6 +24,10 @@ _FIELDS = frozenset("""
     ChargeAmount ChargeTargets ReloadAmount ReloadTargets
     FlyingTargets DisableTargets DestroyTargets ForceUseTargets
     PercentSlowReduction PercentFreezeReduction DestroyImmunity CooldownDisabled
+    RepairTargets TransformTargets EnchantTargets EnchantRemoveTargets
+    ShieldRemoveAmount RegenRemoveAmount TempoRemoveAmount RageRemoveAmount
+    TempoCost FlatTempoCostReduction PercentTempoCostReduction
+    PercentChargeReduction PercentHasteReduction QuestCompletedCount
 """.split())
 _LOCK = Lock()
 _REPORT = ContextVar("report_records", default=None)
@@ -37,6 +41,24 @@ def report_records():
         yield
     finally:
         _REPORT.reset(token)
+
+
+def report_value(key, build, *, template=None):
+    """Cache immutable derivatives for this report only.
+
+    A generated target or an edited copy can reuse a template ID with other
+    contents. Only the exact database record owned by this report is shared.
+    """
+    cache = _REPORT.get()
+    if cache is None:
+        return build()
+    if template is not None:
+        if not isinstance(template, dict) or cache.get((template.get("Id"), False)) is not template:
+            return build()
+    entry = ("derived", key)
+    if entry not in cache:
+        cache[entry] = build()
+    return cache[entry]
 
 
 @lru_cache(maxsize=1)

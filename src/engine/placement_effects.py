@@ -1,6 +1,7 @@
 """Compile position-dependent combat targets once per layout search."""
 from collections import defaultdict
 
+import card_stats
 import client_text
 
 
@@ -53,6 +54,12 @@ def _active(data, tier, extra):
             yield effect, list(_nodes(effect))
 
 
+def _active_for(card, data, tier, extra):
+    # Carts share the definitions, never the item's buffs, slot or targets.
+    key = ("effects", data.get("Id"), card.get("tier"), card.get("enchant"))
+    return card_stats.report_value(key, lambda: tuple(_active(data, tier, extra)), template=data)
+
+
 def _enemy_targets(enemies, reactions):
     """An enemy's own neighbor/edge effects do not constrain our layout."""
     for enemy in enemies:
@@ -60,7 +67,7 @@ def _enemy_targets(enemies, reactions):
             continue
         for card in enemy.get("cards") or ():
             data = client_text.record(card)
-            for effect, nodes in _active(data, data["Tiers"][card["tier"]], _extra(card, data)):
+            for effect, nodes in _active_for(card, data, data["Tiers"][card["tier"]], _extra(card, data)):
                 subject = (effect.get("Trigger") or {}).get("Subject") or {}
                 local = (subject.get("$type") == "TTargetCardSelf"
                          or subject.get("TargetSection") in ("SelfHand", "SelfBoard", "SelfNeighbors"))
@@ -179,11 +186,17 @@ def _compile(state, widths, enemies):
                 reward = entry.get("Reward") or {}
                 dynamic.update(reward.get("Tags") or ())
                 dynamic.update(reward.get("HiddenTags") or ())
-        for effect, nodes in _active(data, tier, extra):
+        for effect, nodes in _active_for(card, data, tier, extra):
             if item and not _plain_damage(effect):
                 sensitive.add(source)
             for node in nodes:
-                if node["$type"] in _REACTIONS:
+                kind = node["$type"]
+                # Opening effects and other listeners can share a dispatch
+                # even with no cooldown at all. Equal priorities fire in
+                # board order, so keep that relative order in the effect key.
+                if item and (kind=="TTriggerOnFightStarted" or kind in _REACTIONS):
+                    buckets[(kind, effect.get("Priority") or "Medium")].add(source)
+                if kind in _REACTIONS:
                     reactions.add(source if item else None)
                 if "AddTags" in node["$type"]:
                     dynamic.update(node.get("Tags") or ("*",))

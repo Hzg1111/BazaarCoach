@@ -26,46 +26,34 @@ $cache = Read-Host '归档目录'
 python -B -X utf8 scripts/release.py --game $game --cache $cache
 ```
 
-构建脚本使用随包 PowerShell 自带的 Roslyn，分别引用游戏目录中的 Mono 程序集和运行时中的 .NET 引用程序集。仅从游戏目录读入引用，输出到临时构建目录和 `dist/`。构建时的系统策略需允许运行已检查的本地脚本。将仓库放在短路径有助于兼容 Windows 文件名长度限制。
+构建脚本使用随包 PowerShell 自带的 Roslyn，分别引用游戏目录中的 Mono 程序集和运行时中的 .NET 引用程序集。候选包先在临时目录完成[统一验收](acceptance.md)，通过后才写入输出目录。构建时的系统策略需允许运行已检查的本地脚本。将仓库放在短路径有助于兼容 Windows 文件名长度限制。
 
 ## 测试
 
-无需游戏的检查可在 GitHub Actions 或本机运行。每个 C# 测试使用一个独立的 PowerShell 7 进程。
+日常与发版使用同一个入口。日常检查使用 Windows x64、Python 3.12、PowerShell 7 和 Windows PowerShell 5.1。第一条命令与 CI 相同，无需游戏。第二条还会检查本机卡表、候选战斗引擎与隔离安装。两条命令均只做验收，详见[覆盖范围、失败处理和新增案例模板](acceptance.md)。
 
 ```powershell
-python -B -X utf8 -m unittest discover -s tests/engine -v
-pwsh -NoProfile -File tests/plugin/test.ps1
-pwsh -NoProfile -File tests/plugin/test_size.ps1
-pwsh -NoProfile -File tests/plugin/test_hud.ps1
-pwsh -NoProfile -File tests/plugin/test_update_install.ps1
-pwsh -NoProfile -File tests/plugin/test_transport.ps1 -Python python.exe
-python -B -X utf8 scripts/release.py --source-only
+python -I -B -X utf8 scripts/release.py --source-only --check-only
+python -I -B -X utf8 scripts/release.py --game $game --cache $cache --check-only
 ```
+
+引擎启动测试覆盖断管、提前退出、CET 兼容启动和超时。安装事务测试使用独立的临时目录和占位文件，执行安装器中的实际切换与回滚函数。测试包含 Windows 目录占用、暂存自检失败、短暂文件锁和持续占用。测试时不需要改动系统安全设置。
 
 界面测试用轻量替身执行实际战报代码，验证准备时窗口保持隐藏、提前开关和首次显示不再新建控件。它不能测出 Unity 渲染开销。测试真实首帧需重启客户端并在对局中第一次按 F9。BepInEx 日志的 `HUD prepared` 记录字体与最慢准备步骤，`First open` 记录快照、提交及界面调用的主线程毫秒数。这些数字不含后续渲染与后台模拟，需与游戏进程帧时间分别核对。
 
 完整发布测试使用本地已安装的游戏和 BPP，将必要引用复制到临时目录，放置空的进程占位文件，使用合成的牌面验证两个模式。只对临时副本调用安装和卸载。测试首先刻意省略 BPP，应看到一次依赖错误。之后完成安装、检查、两种模式的初测与复测、卖牌后保留结果和卸载，最后打印 PASS。游戏更新如更改了测试物品名或预设，需要人工复核样例。
 
 ```powershell
-python -B -X utf8 tests/release_smoke.py --game $game --zip dist/BazaarCoach-2.2.0-win-x64.zip
+$version = (Get-Content -LiteralPath VERSION -Raw).Trim()
+python -B -X utf8 tests/release_smoke.py --game $game --zip "dist/BazaarCoach-$version-win-x64.zip"
 ```
 
-游戏内已安装同版插件时，以下命令可对照真实卡库检查野怪。也可以给命令追加 `--app <解压目录>/payload/BepInEx/BazaarCoach` 测试未安装的完整包。用例会额外启动本机计算进程，建议在没有战斗时执行。
+排查单项时可使用以下命令。部分专项会导入工作区源码，另一些会读取已安装的插件。发布验收由统一入口校对候选包与源码后在隔离目录执行，单项结果只能用于诊断。
 
 ```powershell
-python -B -X utf8 tests/transform_combat.py --game $game
-python -B -X utf8 tests/opponent_health_combat.py --game $game
-python -B -X utf8 tests/tag_combat.py --game $game
-python -B -X utf8 tests/aura_order_combat.py --game $game
-python -B -X utf8 tests/ammo_combat.py --game $game
+python -B -X utf8 -m unittest discover -s tests/engine -v
+pwsh -NoProfile -File tests/plugin/test_hud.ps1
 python -B -X utf8 tests/timing_combat.py --game $game
-python -B -X utf8 tests/timeline_combat.py --game $game
-python -B -X utf8 tests/control_combat.py --game $game
-python -B -X utf8 tests/freeze_trigger_combat.py --game $game
-python -B -X utf8 tests/stash_combat.py --game $game
-python -B -X utf8 tests/count_combat.py --game $game
-python -B -X utf8 tests/destruction_combat.py --game $game
-python -B -X utf8 tests/monster_audit.py --game $game --samples 16
 python -B -X utf8 tests/monster_audit.py --game $game --samples 64 --stress --json build/audit.json
 ```
 
@@ -74,6 +62,10 @@ python -B -X utf8 tests/monster_audit.py --game $game --samples 64 --stress --js
 生命值在开战光环首次结算后、开战伤害触发前读取。基础生命只用于构造敌人和核验预设，不能用开战数值再次叠加光环。用单发步枪分别造成 5759 和 5760 点伤害，检查暴徒的击杀阈值。发布前用 `--samples 64` 覆盖粗鲁机械师随机换出水银后的镜像分支，可加 `--json <路径>` 保存统计。版本更新如改变暴徒、发条爷爷或仙女环的模板，需要先核对客户端数据再更新测试预期。
 
 标签回归测试从多个初始棋盘复测相同目标站位，比较钢琴相邻、移开及入仓后的加伤。先还原模板与附魔，自当前光环结算结果中识别临时标签，再拟合属性。对照组的永久额外伙伴标签在更换布局后仍应保留。
+
+插件用 `CoachSnapshot.CardStats` 采集物品属性。运行 `pwsh -NoProfile -File tests/plugin/test_snapshot.ps1` 可将模拟的客户端对象交给正式采集函数，再用 Python 核对传入战斗引擎的字段。普通数值与任务进度进入 `observed`，弹药余量单列为 `currentAmmo`。商店买价用于预算，已持有物品的售价用于校准。已知成长技能的累计值由技能自己持有，玩家的购买计数单独传入。保留显式零值，缺失字段由模板和实际品质恢复，无法推断的累计加成会影响对应候选的可用性。
+
+场外校准用现有物品、资源和当前余弹。商店单买、双买共用同一次购前校准，每个购物方案再独立更新余额、购买计数和库存。开战预览与战斗都走 `PrepareOpening`，时点为光环结算和填弹后、开战动作前。卡图按实例对照买前后的属性。缓存仅在同一次计算中共享数据库模板的派生数据，生成的训练靶和修改过的模板独立处理。
 
 数量条件分两步验证。`tests/count_combat.py` 先检查 24 档能否生成符合条件的候选，再用战斗进程对比换阵前后的冷却、首击、暴击、生命值和伤害。预选按物品实例计数，分别检查当前品质、附魔、场上数量、相邻位置和技能授予的标签。每档保留原阵，达标的候选仍须通过同一组战斗测试才能获得推荐。
 
@@ -101,9 +93,9 @@ CI 不包含游戏资源，只验证不依赖客户端的部分。发布前还�
 
 1. 确认非商业许可、第三方声明和[游戏协议](https://store.steampowered.com/eula/1617400_eula_0)适用于拟发布用途。检查变更记录、VERSION、RuntimePaths.cs 和文档中的版本号一致。
 2. 仅将源码仓库推送至 GitHub。不要将 `build/`、`dist/`、`.cache/` 或本地游戏目录加入 Git。不要将整个工作区上传。
-3. 完整构建并验证最终 ZIP。源代码专用构建没有重新生成全套校验值，不可直接用其旧校验值发布。
-4. 在 Hzg1111/BazaarCoach 创建草稿，标签用 `v2.2.0` 这样的三段版本号，上传 `dist/` 的 Windows 完整包、源码 ZIP 和 `SHA256SUMS.txt`。
-5. 确认附件名为 `BazaarCoach-2.2.0-win-x64.zip`、GitHub 生成的 SHA-256 与本地值一致，再发布为最新正式版。更新器从 [GitHub Releases](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) 读取正式版本号、文件名、大小和校验值，用户确认下载时会再查一次。
+3. 核对本次 Windows 完整验收报告及实机检查记录。源码专用构建不会生成全套校验值。失败时输出目录可能仍有上次的文件，须逐件比对本次报告里的哈希。
+4. 在 Hzg1111/BazaarCoach 创建草稿，标签为 `v<VERSION>`，上传 `dist/` 的 Windows 完整包、源码 ZIP 和 `SHA256SUMS.txt`。
+5. 确认附件名为 `BazaarCoach-<VERSION>-win-x64.zip`、GitHub 生成的 SHA-256 与本地值一致，再发布为最新正式版。更新器从 [GitHub Releases](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) 读取正式版本号、文件名、大小和校验值，用户确认下载时会再查一次。
 
 ## 可选的 CNB 更新镜像
 

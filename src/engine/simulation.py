@@ -2,10 +2,12 @@
 from collections import Counter, defaultdict
 import math
 import time
+from itertools import zip_longest
 
 import battle_engine
 import card_stats
 import client_text
+import health_effects
 import hero_hp
 import lineup_compare
 import opponents
@@ -83,6 +85,29 @@ def _finalists(rows, layouts, families=None, *, protect_adjacent=False):
     if protect_adjacent or len(layouts) >= 512:
         keep.extend(i for i in lineup_compare.adjacent_trials(layouts) if i in moves and i not in keep)
     return keep
+
+
+def _starts(rows, boards, formation):
+    """Rotate opponents and equipment sets. Discovery scores never certify a change."""
+    groups = defaultdict(list)
+    for row in rows:
+        if lineup_compare.valid(row) and (not formation or not row["storm"]):
+            groups[row["enemy"]].append(row)
+    if formation:
+        ranked = [sorted(group, key=lineup_compare.speed_key) for group in groups.values()]
+    else:
+        ranked = [sorted(group, key=_rank, reverse=True) for group in groups.values()]
+    starts = {}
+    for band in zip_longest(*ranked):
+        for row in band:
+            if row is None:
+                continue
+            i = row["layout"]
+            if boards[i]:
+                starts.setdefault(frozenset(dict(boards[i])), i)
+            if len(starts) >= 6:
+                return list(starts.values())
+    return list(starts.values())
 
 
 def _summary(row, baseline, label):
@@ -185,12 +210,21 @@ def _display_layouts(boards, items, comparison, reports):
     return layouts
 
 
-def _opening_changes(layouts, execute):
+def _opening_stats(execute, indices):
+    if not getattr(execute, "inspect", False):
+        return {}
+    return {row["layout"]: {v["slot"]: v for v in row["stats"]}
+            for row in execute(dict(inspect=list(indices))) if not row["unsupported"]}
+
+
+def _opening_changes(layouts, execute, *, original=None):
     """Socket IDs address one board, report IDs identify copies across boards."""
-    if len(layouts) < 2 or not getattr(execute, "inspect", False):
+    if len(layouts) < 2 or original == {}:
         return
-    stats = {r["layout"]: {v["slot"]: v for v in r["stats"]}
-             for r in execute(dict(inspect=list(layouts))) if not r["unsupported"]}
+    indices = [i for i in layouts if i != 0 or original is None]
+    stats = _opening_stats(execute, indices)
+    if original is not None:
+        stats[0] = original
     for i, layout in layouts.items():
         if i == 0:
             continue
@@ -206,26 +240,12 @@ def _opening_changes(layouts, execute):
 
 
 def _review_boards(state, search):
-    """Check final inventory capacity before sending a manual trial to the engine."""
-    selected = set(state["state"]["selection"])
-    owned = [c for c in state["cards"] if c.get("owner") == "player" and c.get("type") == "Item"
-             and c.get("section") in ("Hand", "Stash") and c.get("id") not in selected]
-    widths = {c["id"]: placements._width(c) for c in owned}
-    original = {c["id"]: placements._slot(c) for c in owned if c["section"] == "Hand"}
-    if len(widths) != len(owned) or not all(widths.values()) or dict(search["layouts"][0]) != original:
+    """Defend the worker boundary, including externally restored search results."""
+    inv = placements.Inventory(state)
+    boards = search["layouts"]
+    if not boards or not inv.legal(boards[0]) or dict(boards[0]) != dict(inv.original):
         raise ValueError("无法核对当前上场物品和尺寸")
-    total = sum(widths.values())
-    kept = []
-    for board in search["layouts"]:
-        layout = dict(board)
-        if len(layout) != len(board) or not layout.keys() <= widths.keys():
-            continue
-        if total - sum(widths[k] for k in layout) > placements._STASH:
-            continue
-        kept.append(board)
-    if not kept or dict(kept[0]) != original:
-        raise ValueError("原阵与仓库容量不符，暂不比较")
-    return kept
+    return [b for b in boards if inv.legal(b)]
 
 
 def _weapon_counts(state, boards):
@@ -256,17 +276,9 @@ def simulate(state, *, limit=24, samples=16, seed=41813, timeout=80,
     start = time.monotonic()
     pool = opponents.choose(state, limit=3)
     enemies = [e for e in pool["enemies"] if not e["unknown"]]
-    search = placements.generate(state, limit=limit, enemies=enemies, **({"retry": retry} if retry else {}))
-    boards = search["layouts"]
-    if not boards:
-        raise ValueError("；".join(search["warnings"]) or "无可行站位")
-    boards = _review_boards(state, search)
-    if len(boards) != len(search["layouts"]):
-        search["warnings"].append("已排除持有物品或仓库容量不符的站位")
-        search["exhaustive"] = False
     if pool["mode"] != ("stress" if formation_review else "pve"):
         raise ValueError("事件已变化，请重新打开模拟")
-    warnings = [*search["warnings"], *pool["warnings"]]
+    warnings = list(pool["warnings"])
     if not enemies:
         raise ValueError(" ".join(warnings) or "没有可匹配的参考敌阵")
     if pool["mode"] == "pve":
@@ -281,25 +293,81 @@ def simulate(state, *, limit=24, samples=16, seed=41813, timeout=80,
         targets = [i for i, e in enumerate(enemies) if e["index"] == retry["index"]]
         if len(targets) != 1:
             raise ValueError("选中的野怪已变化")
-    names, items_by_id = _board_items(state, boards)
-    families = _families(state, boards, search.get("outputs"))
-    peers = search.get("peers") if len(boards) == len(search["layouts"]) else None
-    labels = [" ".join(f"{pos}·{names[k]}" for k, pos in board) or "空场" for board in boards]
-    # Only the formation report needs a neutral target. Avoid benchmarking
-    # every PvE encounter or testing cards that the player does not own.
-    packet = battle_engine.request(state, boards, enemies, warnings)
     estimate = {}
+    profile_hp = None
     if formation_review:
         estimate = hero_hp.estimate(state["run"]["day"])
         if target_hp is not None:
             estimate["hp"] = target_hp
-        estimate["items"] = battle_engine.add_training_target(packet, estimate)
+        if timeline and estimate["hp"] == hero_hp.training_hp(state["run"]["day"]):
+            profile_hp = estimate["hp"]
     probe = max(2, min(12, samples//8))
     initial_seed = seed if probe_seed is None else probe_seed
+    if full_probe:
+        cache = None
+    session_cache = cache
+    if cache is None and not full_probe:
+        cache = reference_probe.ReferenceCache()
+    prefix, coverage = [], {}
+    shop = formation_review and retain_packet and state["state"].get("name")=="Encounter"
+    calibration = battle_engine.Calibration() if shop else None
+
+    def probe_leaders(first):
+        # Use the first 64 ordinary probe rows as search feedback. No extra
+        # opponents, HP profiles, validation seeds or battles are requested.
+        if current is not None and not current():
+            raise battle_engine.Superseded("局面已变化")
+        packet = battle_engine.request(state, first, enemies, warnings)
+        if calibration:
+            calibration.prepare(packet, warnings)
+        if formation_review:
+            battle_engine.add_training_target(packet, estimate)
+        with battle_engine.worker(packet, warnings, timeout=timeout) as execute:
+            if calibration:
+                calibration.remember(packet, execute)
+            def run(batch):
+                return _track_coverage(execute(batch), coverage, batch.get("benchmark", False))
+            if formation_review:
+                dependent = health_effects.dependent_layouts(packet) if timeline else set()
+                def training(batch):
+                    if profile_hp and session_cache is not None and not batch.get("timeline"):
+                        return session_cache.training(batch, first, profile_hp, run)
+                    return run(batch)
+                prefix.extend(lineup_compare.offense_probe(
+                    training, range(len(first)), len(enemies), probe, initial_seed, profile_hp, dependent))
+            else:
+                batch = dict(pairs=[(i, e) for e in targets for i in range(len(first))],
+                             samples=probe, seed=initial_seed)
+                prefix.extend(run(batch) if cache is None else cache.fetch(batch, first, run))
+                if any(not lineup_compare.valid(r) for r in prefix):
+                    warnings.append("部分初筛战斗有未覆盖效果或计算失败")
+        return _starts(prefix, first, formation_review)
+
+    search = placements.generate(state, limit=limit, enemies=enemies, retry=retry,
+                                 probe_leaders=probe_leaders)
+    warnings.extend(search["warnings"])
+    if not search["layouts"]:
+        raise ValueError("；".join(search["warnings"]) or "无可行站位")
+    boards = _review_boards(state, search)
+    if len(boards) != len(search["layouts"]):
+        if prefix:
+            raise ValueError("初筛站位与持有物品不符")
+        warnings.append("已排除持有物品或仓库容量不符的站位")
+        search["exhaustive"] = False
+    names, items_by_id = _board_items(state, boards)
+    families = _families(state, boards, search.get("outputs"))
+    peers = search.get("peers") if len(boards) == len(search["layouts"]) else None
+    labels = [" ".join(f"{pos}·{names[k]}" for k, pos in board) or "空场" for board in boards]
+    packet = battle_engine.request(state, boards, enemies, warnings)
+    if calibration:
+        calibration.prepare(packet,warnings)
+    if formation_review:
+        estimate["items"] = battle_engine.add_training_target(packet, estimate)
     if current is not None and not current():
         raise battle_engine.Superseded("局面已变化")
     with battle_engine.worker(packet, warnings, timeout=timeout) as execute:
-        coverage = {}
+        if calibration:
+            calibration.remember(packet,execute)
         def run(batch):
             # A large probe may cover 512 boards against three opponents.
             # Keep seed pairs intact while letting a page change cancel it.
@@ -313,11 +381,6 @@ def simulate(state, *, limit=24, samples=16, seed=41813, timeout=80,
                 results.extend(_track_coverage(execute(part), coverage, batch.get("benchmark", False)))
             return results
 
-        if full_probe:
-            cache = None
-        session_cache = cache
-        if cache is None and not full_probe:
-            cache = reference_probe.ReferenceCache()
         def references(indices):
             pairs = [(i, e) for e in targets for i in indices]
             batch = dict(pairs=pairs, samples=probe, seed=initial_seed)
@@ -328,10 +391,9 @@ def simulate(state, *, limit=24, samples=16, seed=41813, timeout=80,
 
         compare = {}
         if formation_review:
-            auto = timeline and estimate["hp"] == hero_hp.training_hp(state["run"]["day"])
             weapons = _weapon_counts(state, boards)
             def training(batch):
-                if (auto and session_cache is not None and batch.get("benchmark")
+                if (profile_hp and session_cache is not None and batch.get("benchmark")
                         and not batch.get("timeline") and batch["seed"] == initial_seed):
                     return session_cache.training(batch, boards, estimate["hp"], run)
                 return run(batch)
@@ -348,19 +410,22 @@ def simulate(state, *, limit=24, samples=16, seed=41813, timeout=80,
                     return references(range(len(boards)))
                 return reference_probe.screen(references, trials, formations, boards,
                                               families, weapons, probe)
+            controls = tempo_search.control_sources(state)
+            def tradeoff(i):
+                return tempo_search.lost_control(controls, boards[0], boards[i])
             compare = lineup_compare.compare(training, labels, enemies, samples, probe, seed,
                                              preview, weapons, boards, names, packet=packet,
                                              probe_seed=initial_seed,
                                              bound=None if full_probe or peers else (choose, bound),
-                                             timeline=timeline, profile_hp=estimate["hp"] if auto else None,
+                                             timeline=timeline, profile_hp=profile_hp, prefix=prefix,
+                                             tradeoff=tradeoff,
                                              peers=peers, seeking=bool(retry),
                                              families=families, protect_adjacent=limit>=512)
-            controls = tempo_search.control_sources(state)
             for group in compare.get("groups", ()):
                 for key in ("best", "fast"):
                     pick = group.get(key)
                     if pick:
-                        lost = tempo_search.lost_control(controls, boards[0], boards[pick["id"]])
+                        lost = tradeoff(pick["id"])
                         if lost:
                             pick["lostControl"] = lost
             displayed = _display_layouts(boards, items_by_id, compare, [])
@@ -368,7 +433,9 @@ def simulate(state, *, limit=24, samples=16, seed=41813, timeout=80,
                 _opening_changes(displayed, execute)
         else:
             grouped = defaultdict(list)
-            for r in references(range(len(boards))):
+            for r in prefix:
+                grouped[r["enemy"]].append(r)
+            for r in references(range(tempo_search.PREFIX if prefix else 0, len(boards))):
                 grouped[r["enemy"]].append(r)
             finals = []
             for i in targets:
@@ -399,7 +466,7 @@ def simulate(state, *, limit=24, samples=16, seed=41813, timeout=80,
             if any("error" in row or row["unsupported"] for row in report["results"]):
                 warnings.append("部分复测结果受未覆盖机制影响")
     result = dict(mode=pool["mode"], tested=len(boards), limit=limit, rosters=len({r for r, _ in families}),
-                total=search["total"], exhaustive=search["exhaustive"],
+                total=search["total"], exhaustive=search["exhaustive"], expanded=search.get("expanded", 0),
                 microTested=search.get("microTested", 0), microTotal=search.get("microTotal", 0),
                 boardStart=search["low"], boardEnd=search["high"],
                 layouts=displayed if formation_review else _display_layouts(boards, items_by_id, compare, reports),
@@ -408,6 +475,8 @@ def simulate(state, *, limit=24, samples=16, seed=41813, timeout=80,
                 elapsed=round(time.monotonic()-start, 3))
     if retain_packet:
         result["_boards"] = boards
+        if calibration and calibration.fit:
+            result["_fit"] = calibration
         if formation_review and timeline:
             result["_packet"] = packet
     return result

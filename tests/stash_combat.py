@@ -89,6 +89,28 @@ def check(game, app, worker):
     case("income", ["Open for Business", "Ring King Gauntlets"], ["Pantry"], income=7)
     case("income from scratch", ["Open for Business", "Ring King Gauntlets"], ["Pantry"])
     case("ring", ["Ring King Gauntlets"], ["Signet Ring"])
+    # No template hint or stash target: the aura targets its owner's income.
+    # A store-only aura must be active before and after fitting a display.
+    case("only active in stash", ["Ring King Gauntlets"], ["Signet Ring"],income=7,
+         observed={"H0":dict(DamageAmount=7)})
+    from copy import deepcopy
+    probe=packets["only active in stash"]=deepcopy(packets["only active in stash"])
+    ring=probe["templates"][template("Signet Ring")["Id"]]
+    ring["Auras"]["0"]["ActiveIn"]="StashOnly"
+    def remove_hints(node):
+        if isinstance(node,dict):
+            node.pop("WorksFromStash",None)
+            assert not str(node.get("TargetSection","")).endswith("Stash")
+            for child in node.values():
+                remove_hints(child)
+        elif isinstance(node,list):
+            for child in node:
+                remove_hints(child)
+    remove_hints(probe["templates"])
+    negative=packets["only active in hand"]=deepcopy(probe)
+    negative["templates"][ring["Id"]]["Auras"]["0"]["ActiveIn"]="HandOnly"
+    negative["player"]["attrs"].pop("Income")
+    negative["player"]["cards"][0]["observed"]={}
     case("price", ["Heirlooms"], ["Loupe"])
     case("price after use", ["Heirlooms"], ["Loupe"], limit=4200)
     case("repeat", ["Gunner", "Shuriken"], ["Shuriken"], limit=6500)
@@ -96,6 +118,46 @@ def check(game, app, worker):
     case("tome in hand", ["Blender", "Hemlock", "The Tome of Yyahan"], [], limit=6500)
 
     results = dict(zip(packets, timing_combat.run(engine, packets.values()), strict=True))
+
+    def check_purchase_isolation():
+        from copy import deepcopy
+        import shop_compare as shop
+        def item(name, key, slot, **attrs):
+            data=template(name)
+            return dict(id=key,name=name,size=data["Size"],template=data["Id"],type="Item",
+                        owner="player" if slot is not None else None,section="Hand" if slot is not None else "",
+                        socket=f"Socket_{slot}" if slot is not None else "",tier=data["StartingTier"],
+                        tags=data["Tags"],attributes=attrs)
+        state=dict(run=dict(day=4,hour=2),player=dict(hero="Vanessa",attributes=dict(Level=5,Gold=20,
+                   HealthMax=1000,Custom_4=5)),state=dict(name="Encounter",selection=["B","G"]),
+                   cards=[item("Junkyard Lance","L",0,DamageAmount=35),item("Red Gumball","R",3),
+                          item("Blue Gumball","B",None,BuyPrice=3),item("Green Gumball","G",None,BuyPrice=4)])
+        snapshot=deepcopy(state)
+        fit=engine.Calibration()
+        opening={}
+        foe=dict(name="Target",hero="Common",hp=100000,attrs={},monster=False,cards=[])
+        for n in (0,2,1,0,1,2):
+            frame=state if not n else shop.purchase(state,shop.offers(state)[:n],
+                                                   engine.game_mode()["StandardPrices"]["ItemSellPrices"])
+            original=[("L",0),("R",3)]
+            trial=original+[("B",4),("G",5)][:n]
+            boards=[original,trial] if n else [original]
+            kw=dict(frame=frame,boards=boards,enemies=[foe],hp=10000,samples=2,seed=42,current=None,buying=bool(n))
+            cached=shop.evaluate(**kw,calibration=fit,original_opening=opening)
+            direct=shop.evaluate(**kw)
+            assert fit.fit and len(cached)==len(direct)==1
+            assert cached[0]["timelines"]==direct[0]["timelines"]
+            assert all(line[1]==35+n*25 for line in cached[0]["timelines"]),n
+            assert opening[0]["damage"] == 35
+            if n:
+                lance=next(c for c in cached[0]["cards"] if c["from"]==0)
+                assert (lance["hitBefore"],lance["hitAfter"]) == (35,35+n*25),lance
+            assert state==snapshot
+        print("PASS: purchase calibration and independent carts agree in either order")
+    try:
+        check_purchase_isolation()
+    finally:
+        engine.close_idle_worker()
 
     def expect(label, key="Hand-0", **wanted):
         row = results[label]
@@ -125,7 +187,9 @@ def check(game, app, worker):
     expect("counters", Custom_1=3)
     expect("counters", "Hand-2", Custom_1=2)
     expect("opening", DamageAmount=13, Custom_2=6)
-    for label, value in (("income", 7), ("income from scratch", 2), ("ring", 2)):
+    expect("only active in hand",None,income=1)
+    expect("only active in hand",DamageAmount=1)
+    for label, value in (("income", 7), ("income from scratch", 2), ("ring", 2),("only active in stash",7)):
         expect(label, None, income=value)
         expect(label, DamageAmount=value)
     expect("price", SellPrice=2, ShieldApplyAmount=4)

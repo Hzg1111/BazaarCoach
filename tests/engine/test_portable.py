@@ -261,6 +261,26 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(run.call_count, 3)
             self.assertIsNone(self.client.cached)
 
+    def test_store_survives_hp_projection_and_returns_only_on_home_threshold(self):
+        self.state["state"]["name"]="Encounter"
+        self.publish()
+        info=self.client.poll()
+        command="refresh "+info["key"]
+        hp=info["autoHp"]
+        with patch.object(simulation,"simulate") as simulate:
+            out=simulated_formation(self.state,limit=24,samples=16,target_hp=hp)
+            shop=dict(gold=5,rows=[{"name":"baseline"},{"name":"trial"}])
+            simulate.return_value=dict(out,shop=shop)
+            self.client.poll(command)
+            self.client.task[1].result(timeout=2)
+            self.assertEqual(self.client.poll()["shop"],shop)
+            self.assertNotIn("shop",self.client.poll(f"{command} {hp+100}"))
+            self.assertEqual(self.client.poll(f"{command} {hp}")["shop"],shop)
+            self.assertEqual(simulate.call_count,1)
+        self.state["run"]["hour"]+=1
+        self.publish()
+        self.assertNotIn("shop",self.client.poll())
+
     def test_pve_cannot_override_enemy_health(self):
         with self.assertRaises(ValueError):
             simulation.simulate({}, target_hp=3000)

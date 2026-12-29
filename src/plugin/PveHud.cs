@@ -753,15 +753,15 @@ internal sealed partial class PveHud
             hp[i].text=r.Health>0?r.Health.ToString():busy?"…":"—";
             current[i].text=r.Rate(false);
             current[i].color=Tone(r.ShownRate(false));
-            recommended[i].text=r.Better?r.Rate(true):r.Win>=0?"同原位":"—";
-            recommended[i].color=r.Better?Tone(r.ShownRate(true)):Quiet;
+            recommended[i].text=r.HasPlan?r.Rate(true):r.Win>=0?"同原位":"—";
+            recommended[i].color=r.Better?Tone(r.ShownRate(true)):r.HasPlan?Soft:Quiet;
             share=Mathf.Clamp01((float)r.ShownRate(false)/100f);
             bars[i].color=Tone(r.ShownRate(false));
             if(r.Checking || r.AuditFailed)
             {
                 current[i].color=bars[i].color=Soft;
                 recommended[i].color=Blue;
-                if(!r.Better) recommended[i].text=r.AuditFailed?"待重试":r.VerifyDone<0?"待验证":"验证中";
+                if(!r.HasPlan) recommended[i].text=r.AuditFailed?"待重试":r.VerifyDone<0?"待验证":"验证中";
             }
             if(lastView.Stale) current[i].color=recommended[i].color=bars[i].color=Quiet;
         }
@@ -822,7 +822,7 @@ internal sealed partial class PveHud
                 advice.text="原位 "+actual+" 胜  ·  "+
                     (r.Better && r.BestWins>=0?"图中方案 "+r.BestWins+"/"+r.Samples+" 胜":
                      r.Better?(visual?"按下图摆放":"建议从左端格 0 起摆放"):r.Win==0?"原位未获胜":"保留原位");
-                if(r.Better && (!visual || expanded)) text=visual?r.Board:Append(LayoutTitle(v),r.Board);
+                if(r.HasPlan && (!visual || expanded)) text=visual?r.Board:Append(LayoutTitle(v),r.Board);
             }
             if(expanded || r.Win<=0 || r.Explain)
                 text=Append(text,r.Reason);
@@ -835,14 +835,14 @@ internal sealed partial class PveHud
         if(v.Checking || r.AuditFailed)
         {
             advice.color=Soft;
-            advice.text=(r.Better?"图中方案":"原位")+"初测 "+r.BestWins+"/"+r.Samples+" 胜";
+            advice.text=(r.HasPlan?"图中方案":"原位")+"初测 "+r.BestWins+"/"+r.Samples+" 胜";
         }
         else if(r.Audited && !v.Adjusting)
         {
             int missed=r.AuditTotal-r.AuditWins;
             advice.color=missed==0?Green:Orange;
             advice.text=v.IsFormation?"验证 "+r.AuditWins+"/"+r.AuditTotal+" 达标":
-                (r.Better?"图中方案 ":"原位 ")+r.AuditWins+" 胜 "+(missed-r.AuditDraws)+" 负"+
+                (r.Better?"图中方案 ":r.HasPlan?"仅对照 ":"原位 ")+r.AuditWins+" 胜 "+(missed-r.AuditDraws)+" 负"+
                 (r.AuditDraws>0?" "+r.AuditDraws+" 平":"");
             if(v.IsFormation)
                 text=Append((missed>0?missed+" 场未达标。":"")+"曲线与用时取自原对比。", text);

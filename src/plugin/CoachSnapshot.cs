@@ -22,13 +22,19 @@ internal static class CoachSnapshot
     };
     // Instance attributes on choice pages. Combat-only modifiers can be absent.
     private static readonly HashSet<string> CardStats = new HashSet<string> {
-        "Damage", "DamageAmount", "CritChance", "Multicast", "CooldownMax", "Ammo", "AmmoMax",
+        "DamageAmount", "CritChance", "Multicast", "CooldownMax", "Ammo", "AmmoMax",
         "ShieldApplyAmount", "BurnApplyAmount", "PoisonApplyAmount", "HealAmount",
         "Lifesteal", "RegenApplyAmount", "ChargeAmount", "HasteAmount", "SlowAmount",
         "FreezeAmount", "ReloadAmount", "PercentCooldownReduction", "FlatCooldownReduction",
         "Tiny", "ChargeTargets", "SlowTargets", "FreezeTargets", "HasteTargets", "ReloadTargets",
         "DamageCrit", "HealCrit", "ShieldCrit", "BurnCrit", "PoisonCrit", "RegenCrit",
-        "PercentSlowReduction", "PercentFreezeReduction", "RageApplyAmount", "TempoApplyAmount"
+        "PercentSlowReduction", "PercentFreezeReduction", "RageApplyAmount", "TempoApplyAmount",
+        "BurnRemoveAmount", "PoisonRemoveAmount", "DestroyImmunity", "CooldownDisabled",
+        "FlyingTargets", "DisableTargets", "DestroyTargets", "ForceUseTargets",
+        "RepairTargets", "TransformTargets", "EnchantTargets", "EnchantRemoveTargets",
+        "ShieldRemoveAmount", "RegenRemoveAmount", "TempoRemoveAmount", "RageRemoveAmount",
+        "TempoCost", "FlatTempoCostReduction", "PercentTempoCostReduction",
+        "PercentChargeReduction", "PercentHasteReduction", "QuestCompletedCount"
     };
 
     internal static bool InRun()

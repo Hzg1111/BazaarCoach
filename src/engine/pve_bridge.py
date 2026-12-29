@@ -337,8 +337,9 @@ def _cache_formation(info, result):
     """Keep only the displayed lineups and full seed traces in this process."""
     selected = {}
     report = _formation_summary(info, result, selected)
+    result.pop("_fit",None)
     if result.get("shop"):
-        report["shop"] = result.pop("shop")
+        report["shop"] = result["shop"]
     samples = report["samples"]
     if not all(damage_timeline.validate(pick.get("timelines"), samples) for pick in selected.values()):
         report["message"] = "延长模拟数据不完整，只显示原始成绩"
@@ -532,6 +533,8 @@ class Bridge:
         info = dict(self.info, targetHp=hp, rows=[dict(row, hp=hp) for row in self.info["rows"]])
         result = dict(self.cached, comparison=comparison, damage=dict(self.cached["damage"], hp=hp))
         report = _formation_summary(info, result)
+        if hp == self.cached["basisHp"] and hp == info["autoHp"] and self.cached.get("shop"):
+            report["shop"] = self.cached["shop"]
         self.reviews.bind(report, result.get("_boards"))
         report["reportId"] = self.report_id
         if serial:

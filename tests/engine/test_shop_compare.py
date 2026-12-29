@@ -28,6 +28,34 @@ class ShopTest(unittest.TestCase):
         self.s["state"]["name"]="Loot"
         self.assertFalse(shop.offers(self.s))
 
+    def test_report_cache_is_scoped_to_the_real_template_and_exact_variant(self):
+        from unittest.mock import Mock
+        stats=shop.card_stats
+        data={"Id":"a","Tiers":{"Bronze":{"AbilityIds":["0"]},"Silver":{"AbilityIds":["1"]}},
+              "Abilities":{"0":{"Action":{"$type":"bronze"}},"1":{"Action":{"$type":"silver"}}},
+              "Enchantments":{"Icy":{"Abilities":{"2":{"Action":{"$type":"ice"}}}}}}
+        fx=shop.placement_effects
+        def effects(tier="Bronze",enchant=None,template=data):
+            return fx._active_for(dict(tier=tier,enchant=enchant),template,template["Tiers"][tier],
+                                  template["Enchantments"].get(enchant,{}))
+        calls=Mock(side_effect=["original","custom","new report"])
+        with stats.report_records():
+            stats._REPORT.get()["a",False]=data
+            self.assertIs(effects(),effects())
+            self.assertEqual(effects("Silver")[0][0]["Action"]["$type"],"silver")
+            self.assertEqual(len(effects("Bronze","Icy")),2)
+            self.assertEqual(len(effects()),1)
+            for _ in range(2):
+                self.assertEqual(stats.report_value(("wire","a"),calls,template=data),"original")
+            custom=deepcopy(data)
+            custom["Abilities"]["0"]["Action"]["$type"]="custom"
+            self.assertEqual(effects(template=custom)[0][0]["Action"]["$type"],"custom")
+            self.assertEqual(stats.report_value(("wire","a"),calls,template=custom),"custom")
+        with stats.report_records():
+            stats._REPORT.get()["a",False]=data
+            self.assertEqual(stats.report_value(("wire","a"),calls,template=data),"new report")
+        self.assertEqual(calls.call_count,3)
+
     def test_no_sale_borrowing_or_mutation(self):
         cart=shop.offers(self.s)
         original=deepcopy(self.s)
@@ -60,3 +88,21 @@ class ShopTest(unittest.TestCase):
             self.assertEqual(len(set(cells)),len(cells))
             self.assertTrue(all(0<=i<=9 for i in cells))
             self.assertFalse({"unknown","free"}.intersection(dict(b)))
+
+    def test_selling_uses_template_size_inheritance_and_actual_observations(self):
+        item = shop.offers(self.s)[1]
+        item['attributes']['Tiny']=1
+        tpl={"Size":"Medium","Tiers":{"Bronze":{"Attributes":{"SellPrice":0}},"Silver":{}},
+             "Enchantments":{"Special":{"Attributes":{"SellPrice":9}}}}
+        self.assertEqual(shop._sale(item,tpl,self.prices),0)
+        self.assertEqual(shop._sale(item,{"Size":"Medium"},self.prices),4)
+        self.assertEqual(shop._sale(dict(item,enchant="Special"),tpl,self.prices),9)
+        with patch.object(shop.client_text,"record",return_value=tpl):
+            hypothetical=shop.purchase(self.s,[item],self.prices)
+            card=next(c for c in hypothetical["cards"] if c["id"]==item["id"])
+            self.assertEqual(card["attributes"]["SellPrice"],0)
+            self.assertTrue(card["_estimatedSale"])
+            item["attributes"]["SellPrice"]=7
+            real=next(c for c in shop.purchase(self.s,[item],self.prices)["cards"] if c["id"]==item["id"])
+            self.assertEqual(real["attributes"]["SellPrice"],7)
+            self.assertNotIn("_estimatedSale",real)

@@ -54,6 +54,10 @@ class PlacementSynergy(unittest.TestCase):
         card = dict(id=key, type=kind, owner="player", name=key, size=size, tier="Silver",
                     tags=list(tags), attributes=attrs or {}, socket=f"Socket_{slot}",
                     section="Hand" if slot is not None else "Stash")
+        if slot is None and not skill:
+            pos = sum(placements._width(c) for c in self.state["cards"]
+                      if c["type"]=="Item" and c["section"]=="Stash")
+            card["socket"] = f"Socket_{pos}"
         self.state["cards"].append(card)
         self.templates[key] = dict(Tags=list(tags), Tiers={"Silver": {}},
                                    Auras={str(i):e for i,e in enumerate(effects)})

@@ -171,6 +171,7 @@ class TestAutomatic(unittest.TestCase):
                 return [dict(layout=i,enemy=0,errors=[],unsupported=[],
                              outcomes=k*batch["samples"])for i,k in ((1,"W"),(0,"L"))]
             yield run
+        self.state["cards"].append(dict(self.state["cards"][0],id="b",section="Stash",socket="Socket_0"))
         req=review.Request(3,(("b",4),),None,42521,True)
         pool=dict(mode="pve",enemies=[dict(unknown=False,index=3)])
         ticks=[]

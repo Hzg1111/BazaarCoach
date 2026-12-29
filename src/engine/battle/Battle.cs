@@ -1,6 +1,7 @@
 // Local, offline adapter for AlphaBazaar's CombatEngine. No controller or game connection.
 using BazaarGameShared.Domain.Cards;
 using BazaarGameShared.Domain.Core.Types;
+using BazaarGameShared.Domain.Effect.AuraActions;
 using BazaarGameShared.Infra.Serialization;
 using BazaarSandbox.Engine;
 using BazaarSandbox.Runtime;
@@ -16,6 +17,7 @@ sealed class Card
     public string Id, Template, Type, Tier, Enchant;
     public int Slot;
     public int? CurrentAmmo;
+    public bool Purchased;
     public string[] Tags = [];
     public Dictionary<string,int> Overrides = new(), Observed = new(), Gains = new();
     public TCardBase Data;
@@ -28,15 +30,25 @@ sealed class Card
             stash ? EInventorySection.Stash : EInventorySection.Hand) {Owner = owner};
         foreach (var (k,v) in Overrides) if (Enum.TryParse<CA>(k, out var t)) card.Override(t,v);
         foreach (var (k,v) in Gains) if (Enum.TryParse<CA>(k, out var t)) card.Nudge(t,v);
+        // A live Tiny item has a smaller footprint even on the first fit.
+        if (inspecting && Observed.TryGetValue("Tiny",out int tiny))
+        {
+            int current = card.GetAttributeValue(CA.Tiny) ?? 0;
+            if (current != tiny) card.Nudge(CA.Tiny,tiny-current);
+        }
         // The snapshot contains the effective tag set. During calibration start
         // with the template and enchantment only; both are already on the instance.
         if (!inspecting)
-            foreach (var tag in Tags ?? []) if (Enum.TryParse<ECardTag>(tag, out var t)) card.BaseTags.Add(t);
+            foreach (var tag in Tags ?? []) if (Enum.TryParse<ECardTag>(tag, out var t)) card.GrantBaseTag(t);
         card.ResetTagsToBase();
         if (Type == "Skill") owner.Skills.Add(card);
-        else if (Type == "SocketEffect") owner.SocketInventory.AddItem(card, (EContainerSocketId)slot, true);
-        else if (stash) owner.StashInventory.AddItem(card, (EContainerSocketId)slot, true);
-        else owner.HandInventory.AddItem(card, (EContainerSocketId)slot, true);
+        else
+        {
+            var inventory = Type == "SocketEffect" ? owner.SocketInventory :
+                stash ? owner.StashInventory : owner.HandInventory;
+            if (!inventory.AddItem(card,(EContainerSocketId)slot,true))
+                throw new InvalidDataException($"Invalid socket span for {card.Name} at {slot}");
+        }
         return card;
     }
 }
@@ -104,6 +116,7 @@ sealed class Side
         var bench = layout == null ? null : benches.GetValueOrDefault(layout);
         foreach (var c in Cards.OrderBy(c => layout?.GetValueOrDefault(c.Id, c.Slot) ?? c.Slot))
         {
+            if (inspect != null && c.Purchased) continue;
             bool stash = layout != null && c.Type == "Item" && !layout.ContainsKey(c.Id);
             // The bench is the complement of this candidate, including cards
             // just moved off the board. It can be queried without taking turns.
@@ -128,8 +141,27 @@ public sealed class Session
     private readonly CombatRules rules;
     private readonly uint day, hour;
     private readonly List<string> warnings = new();
+    private string[] fitIssues = [];
 
     private sealed record StaticCard(TCardBase Data, bool NeedsStash);
+    private static bool ReadsStash(JProperty field)
+    {
+        if (field.Name == "TargetSection" && field.Value.Type == JTokenType.String)
+            return ((string)field.Value).EndsWith("Stash",StringComparison.Ordinal);
+        if (field.Name=="WorksFromStash") return field.Value.Type==JTokenType.Boolean && (bool)field.Value;
+        if (field.Name!="ActiveIn" || (string)field.Value is not ("StashOnly" or "HandAndStash"))
+            return false;
+        var rule = field.Parent;
+        if ((string)rule?["WorksIn"]=="OutOfCombatOnly") return false;
+        // A stored item can affect the hero or the hand without ever naming
+        // SelfStash. A pure self aura is inert unless another effect reads it.
+        var trigger=(string)rule?["Trigger"]?["$type"];
+        if (trigger is null) return (string)rule?["Action"]?["Target"]?["$type"]!="TTargetCardSelf";
+        return trigger is not ("TTriggerOnCardSold" or "TTriggerOnCardPurchased" or
+            "TTriggerOnDayStarted" or "TTriggerOnHourStarted" or "TTriggerOnFightEnded" or
+            "TTriggerOnEncounterCardsDealt" or "TTriggerOnEncounterSelected" or
+            "TTriggerOnCardSelected" or "TTriggerOnRunStarted");
+    }
     // Single-packet constructor retained for the offline effect probes.
     private Session(JObject obj) : this(obj,new Dictionary<string,StaticCard>()) {}
     private Session(JObject obj, Dictionary<string,StaticCard> catalog)
@@ -176,10 +208,7 @@ public sealed class Session
                 var spec = (JObject)pair.Value;
                 var parsed = spec.ToObject<TCardBase>(serializer);
                 if (parsed.Id.ToString() != pair.Key) throw new InvalidDataException("Template mismatch");
-                bool stash = spec.Descendants().OfType<JProperty>().Any(p =>
-                    (p.Name == "TargetSection" && p.Value.Type == JTokenType.String &&
-                     ((string)p.Value).EndsWith("Stash", StringComparison.Ordinal))
-                    || (p.Name == "WorksFromStash" && p.Value.Type == JTokenType.Boolean && (bool)p.Value));
+                bool stash = spec.Descendants().OfType<JProperty>().Any(ReadsStash);
                 catalog[pair.Key] = entry = new(parsed,stash);
             }
             var data = entry.Data;
@@ -190,7 +219,44 @@ public sealed class Session
         Transforms.Install(obj, templates);
         foreach (var side in enemies.Append(player))
             foreach (var c in side.Cards) c.Data = templates[c.Template];
-        Solve(needsStash);
+        var before = obj["beforePurchase"] as JObject;
+        bool alreadyFitted = (bool?)obj["fitted"] == true;
+        var map = new Dictionary<Card, CardInstance>();
+        if (!alreadyFitted)
+        {
+            var original = player.Build(true, layouts[0], map);
+            if (before != null)
+                foreach (var counter in before.Properties())
+                    if (Enum.TryParse<PA>(counter.Name,out var attr))
+                        original.Extra[attr] = (int)counter.Value;
+            Solve(original,map);
+        }
+        else if (needsStash) player.Build(true,layouts[0],map);
+        if (before != null)
+        {
+            // The original display cannot include an item that has not yet
+            // been purchased. Add new instances only after fitting the base.
+            foreach (var c in player.Cards.Where(c=>c.Purchased))
+            {
+                if (c.Type!="Item" || layouts[0].ContainsKey(c.Id))
+                    throw new InvalidDataException("Invalid purchase baseline");
+                var item = c.Create(new Combatant(),c.Slot,true,inspecting:true);
+                var driven = item.GetActiveAuras().Select(a=>a.Action)
+                    .OfType<TAuraActionCardModifyAttribute>().Select(a=>a.AttributeType).ToHashSet();
+                // Keep observed intrinsic bonuses. Derived values (e.g. a
+                // shield based on price) are recomputed on the final board.
+                foreach (var (name,value) in c.Observed)
+                {
+                    if (!Enum.TryParse<CA>(name,out var attr) || driven.Contains(attr) ||
+                        attr==CA.Tiny || (attr==CA.Multicast && value<=1)) continue;
+                    int delta = value - (item.GetAttributeValue(attr) ?? 0);
+                    if (delta!=0) item.Nudge(attr,delta);
+                }
+                c.Gains=item.Deltas.Where(kv=>kv.Value!=0).ToDictionary(kv=>kv.Key.ToString(),kv=>kv.Value);
+                map[c]=item;
+            }
+        }
+        if (needsStash) player.PrepareBenches(layouts,map);
     }
 
     private RunContext Context(Combatant p, Combatant e = null) =>
@@ -198,10 +264,8 @@ public sealed class Session
 
     // Only fit the original choice screen. Moving a card preserves its own permanent
     // modifiers while letting all neighbor and single-weapon auras change.
-    private void Solve(bool needsStash)
+    private void Solve(Combatant side, Dictionary<Card, CardInstance> map)
     {
-        var map = new Dictionary<Card, CardInstance>();
-        var side = player.Build(true, layouts[0], map);
         // A fabricated opponent would make Scythe and Anchor absorb part
         // of their enemy-dependent damage into permanent inventory gains.
         var engine = new CombatEngine(Context(side), rules with {RunPhase = true}, 1);
@@ -227,7 +291,7 @@ public sealed class Session
             {
                 spec.Tags = (spec.Tags ?? []).Where(tag =>
                     Enum.TryParse<ECardTag>(tag, out var t) && !card.Tags.Contains(t)).ToArray();
-                foreach (var tag in spec.Tags) card.BaseTags.Add(Enum.Parse<ECardTag>(tag));
+                foreach (var tag in spec.Tags) card.GrantBaseTag(Enum.Parse<ECardTag>(tag));
             }
         }
         // The displayed stat may be multiplied after permanent changes. A full
@@ -311,8 +375,19 @@ public sealed class Session
         player.Hp = side.HealthMax;
         player.Attrs["HealthRegen"] = side.Regen;
         if (player.Attrs.ContainsKey("Income")) player.Attrs["Income"] = side.Extra[PA.Income];
-        if (needsStash) player.PrepareBenches(layouts, map);
+        if (!engine.RunCoverage.IsClean)
+        {
+            // A missing effect in the original fit also compromises a later
+            // board that moves its source away. Do not promote that board.
+            fitIssues = engine.RunCoverage.Unsupported_.Keys.ToArray();
+            warnings.Add("部分牌面效果未能核实");
+        }
     }
+
+    private object Calibration() => new {
+        hp = player.Hp, attrs = player.Attrs,
+        cards = player.Cards.ToDictionary(c=>c.Id,c=>new { gains=c.Gains, tags=c.Tags })
+    };
 
     private Trial Fight(int layout, int enemy, int seed, bool benchmark, bool timeline, long previewHp,
                         int? targetHp, bool pveStats)
@@ -367,9 +442,10 @@ public sealed class Session
         if (args["inspect"] is JArray indices)
             return indices.Values<int>().Distinct().Select(index => {
                 var side = player.Build(true, layouts[index]);
-                var engine = new CombatEngine(Context(side, enemies[^1].Build(false)), rules, 1);
-                engine.FoldAurasForInspection();
-                return new {layout=index, unsupported=Array.Empty<string>(),
+                var engine = new CombatEngine(Context(side, enemies[^1].Build(false)), rules, 1)
+                    { CaptureInteractions = false };
+                engine.PrepareOpening();
+                return new {layout=index, unsupported=engine.RunCoverage.Unsupported_.Keys.Union(fitIssues).ToArray(),
                     stats=side.BoardCards.Select(c => new {
                         slot=(int)c.LeftSocketId, cd=CombatEngine.EffectiveCooldown(c,rules.FrameMs),
                         damage=c.GetAttributeValue(CA.DamageAmount) ?? 0
@@ -413,7 +489,7 @@ public sealed class Session
                 // rather than a small difference between two averages.
                 times = benchmark ? trials.Select(t => t.Ms).ToArray() : null,
                 hits = benchmark ? trials.Select(t => t.Offense).ToArray() : null,
-                unsupported = trials.SelectMany(t => t.Unsupported).Distinct().Take(12).ToArray(),
+                unsupported = trials.SelectMany(t => t.Unsupported).Union(fitIssues).Take(12).ToArray(),
                 errors = trials.Select(t => t.Error).Where(e => e != null).Distinct().Take(3).ToArray()
             };
             if (pveStats)
@@ -458,8 +534,15 @@ public sealed class Session
                 if (obj["templates"] != null) {
                     current = new Session(obj,catalog);
                     if (catalog.Count>512) catalog.Clear();
-                    Console.WriteLine(JsonConvert.SerializeObject(new {ready=true, warnings=current.warnings,
-                        templateCache=1, cached=catalog.Count, inspect=1}));
+                    var ready = new {ready=true, warnings=current.warnings,
+                        templateCache=1, cached=catalog.Count, inspect=1};
+                    if ((bool?)obj["captureFit"]==true && obj["beforePurchase"]==null && current.fitIssues.Length==0)
+                    {
+                        var reply=JObject.FromObject(ready);
+                        reply["fit"]=JObject.FromObject(current.Calibration());
+                        Console.WriteLine(reply.ToString(Formatting.None));
+                    }
+                    else Console.WriteLine(JsonConvert.SerializeObject(ready));
                 }
                 else Console.WriteLine(JsonConvert.SerializeObject(current.Batch(obj)));
             }

@@ -324,6 +324,14 @@ public sealed class CardInstance : ICard, ISocketable, IEnchantable
             ? new Dictionary<EEnchantmentType, BazaarGameShared.Domain.Cards.Enchantments.TEnchantment>(map)
             : new Dictionary<EEnchantmentType, BazaarGameShared.Domain.Cards.Enchantments.TEnchantment>());
 
+    // Kept separate so that granting and then removing an enchantment with
+    // the same tag cannot erase an independently acquired permanent tag.
+    private HashSet<ECardTag>? _grantedTags;
+    internal void GrantBaseTag(ECardTag tag)
+    {
+        if (BaseTags.Add(tag)) (_grantedTags ??= new()).Add(tag);
+    }
+
     public void Reenchant(EEnchantmentType? enchantment)
     {
         if (Enchantment == enchantment) return;
@@ -338,6 +346,7 @@ public sealed class CardInstance : ICard, ISocketable, IEnchantable
 
         BaseTags.Clear();
         foreach (var tag in _definition.Tags) BaseTags.Add(tag);
+        if (_grantedTags is not null) BaseTags.UnionWith(_grantedTags);
         BaseHiddenTags.Clear();
         foreach (var tag in _definition.HiddenTags) BaseHiddenTags.Add(tag);
         ResetTagsToBase();
@@ -384,7 +393,7 @@ public sealed class CardInstance : ICard, ISocketable, IEnchantable
     public IEnumerable<ECardAttributeType> KnownAttributes
         => BaseAttributes.Keys.Concat(Deltas.Keys).Distinct();
 
-    /// <summary>Tags from the template and enchantment, before any aura.</summary>
+    /// <summary>Template, enchantment and persistent tags, before any aura.</summary>
     public HashSet<ECardTag> BaseTags { get; }
     public HashSet<EHiddenTag> BaseHiddenTags { get; }
 

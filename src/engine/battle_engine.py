@@ -1,19 +1,21 @@
 """Build independent sides from local data. Only the offline combat worker gets these records."""
 import atexit
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack, suppress
 from functools import lru_cache
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
-from threading import Lock, Timer
+from threading import Event, Lock, Timer
 
 import card_stats
 import client_text
+import engine_host
 import formation
 import health_effects
 import transforms
+from board_rules import Inventory
 
 HOME = Path(__file__).resolve().parent / "battle"
 PWSH = card_stats._ROOT / "runtime" / "pwsh" / "pwsh.exe"
@@ -62,6 +64,7 @@ def player_side(state, warnings):
     if type(hp) is not int or hp < 1:
         raise ValueError("缺少己方生命值")
     selected = set(state["state"]["selection"])
+    added = set(state.get("_purchase",{}).get("ids",()))
     cards = []
     hand = []
     missing_ammo = False
@@ -79,6 +82,8 @@ def player_side(state, warnings):
             raise ValueError("格子效果位置缺失")
         observed = {k: v for k, v in (c.get("attributes") or {}).items()
                     if type(v) is int and k in _OBSERVED}
+        if c.get("_estimatedSale"):
+            observed.pop("SellPrice",None)
         # The snapshot shows the ammo *before* combat refill. Keep it separate
         # from permanent modifiers. In particular, zero is not a missing value.
         ammo = (c.get("attributes") or {}).get("Ammo")
@@ -100,6 +105,8 @@ def player_side(state, warnings):
                           observed=observed))
         if has_ammo:
             cards[-1]["currentAmmo"] = ammo
+        if c["id"] in added:
+            cards[-1]["purchased"] = True
         if kind == "Skill" and c["name"] in _GROWTH_SKILLS:
             # Its aura reads the accumulated counter before the opening trigger.
             # Install it before fitting the original board, never per item.
@@ -131,13 +138,11 @@ def player_side(state, warnings):
 def _counter_refs(card, template):
     """Only inspect the equipped tier, enchantment and completed quest rewards."""
     for effect in health_effects.active_effects(card, template):
-        if effect.get("ActiveIn") == "StashOnly":
-            continue
         value = (effect.get("Action") or {}).get("Value") or {}
         if (isinstance(value, dict) and value.get("$type") == "TReferenceValuePlayerAttribute"
                 and (value.get("Target") or {}).get("TargetMode") == "Self"
                 and value.get("AttributeType") in _COUNTERS):
-            yield value["AttributeType"]
+            yield value["AttributeType"],effect.get("ActiveIn") or "HandOnly"
 
 
 def _counter_gaps(packet):
@@ -156,12 +161,14 @@ def _counter_gaps(packet):
     if _COUNTERS.keys() <= player["attrs"].keys():
         return gaps
     for card in player["cards"]:
-        affected = [i for i, board in enumerate(layouts) if card["type"] != "Item" or card["id"] in board]
-        if not affected:
-            continue
-        for key in _counter_refs(card, packet["templates"][card["template"]]):
+        for key, zone in _counter_refs(card, packet["templates"][card["template"]]):
             if key in player["attrs"]:
                 continue
+            affected = []
+            for i, board in enumerate(layouts):
+                stored = card["type"] == "Item" and card["id"] not in board
+                if zone != ("HandOnly" if stored else "StashOnly"):
+                    affected.append(i)
             # The solver infers permanent modifiers from the original display.
             # An unknown baseline aura would stay glued to its former target.
             if 0 in affected:
@@ -172,6 +179,11 @@ def _counter_gaps(packet):
 
 
 def request(state, layouts, enemies, warnings):
+    if state.get("source")=="coach_snapshot" or state.get("_purchase"):
+        inv = Inventory(state)
+        if (not layouts or dict(layouts[0])!=dict(inv.original) or
+                any(not inv.legal(b.items() if isinstance(b,dict) else b) for b in layouts)):
+            raise ValueError("站位与当前物品、格位或仓库容量不符")
     player = player_side(state, warnings)
     templates = {}
     rage = client_text.record(dict(template=_RAGE, type="PlayerEffect"))
@@ -195,8 +207,57 @@ def request(state, layouts, enemies, warnings):
                 raise ValueError(f"{d['InternalName']} 附魔未核实")
     packet = dict(mode=game_mode(), day=state["run"]["day"], hour=state["run"].get("hour", 1),
                   player=player, enemies=enemies, layouts=[dict(l) for l in layouts], templates=templates)
+    if state.get("_purchase"):
+        packet["beforePurchase"] = state["_purchase"]["before"]
     transforms.prepare(packet)
     return packet
+
+
+class Calibration:
+    """One F9 report owns this fit. A different hand must fit its own display."""
+    def __init__(self):
+        self.source = self.fit = None
+        self.warnings = ()
+
+    @staticmethod
+    def _identity(packet):
+        player = packet["player"]
+        attrs = dict(player["attrs"])
+        attrs.update(packet.get("beforePurchase", {}))
+        owned = [c for c in player["cards"] if not c.get("purchased")]
+        return (packet["day"], packet["hour"], packet["layouts"][0], player["hero"],
+                player["hp"], attrs, owned)
+
+    def prepare(self, packet, warnings):
+        if self.fit is None:
+            if "beforePurchase" not in packet:
+                packet["captureFit"] = True
+            return
+        if self.source != self._identity(packet):
+            raise ValueError("购前牌面已变化，请重新模拟")
+        player = packet["player"]
+        fitted = self.fit
+        player["hp"] = fitted["hp"]
+        # Keep the hypothetical cart's gold and purchase counters.
+        for name in ("Income","HealthRegen"):
+            if name in fitted["attrs"]:
+                player["attrs"][name] = fitted["attrs"][name]
+        for c in player["cards"]:
+            if not c.get("purchased"):
+                reference = fitted["cards"][c["id"]]
+                c.update(gains=dict(reference["gains"]),tags=list(reference["tags"] or ()))
+        warnings.extend(self.warnings)
+        packet["fitted"] = True
+
+    def remember(self, packet, execute):
+        if not packet.pop("captureFit", False):
+            return
+        fit = getattr(execute, "fit", None)
+        if isinstance(fit,dict):
+            from copy import deepcopy
+            self.source = deepcopy(self._identity(packet))
+            self.fit = fit
+            self.warnings = getattr(execute, "fit_warnings", ())
 
 
 def add_training_target(packet, estimate):
@@ -241,6 +302,7 @@ def add_training_target(packet, estimate):
 _idle_lock = Lock()
 _idle = None
 _KEEP_WARM_SECONDS = 90
+_preferred_host = None
 
 
 class Superseded(ValueError):
@@ -248,9 +310,14 @@ class Superseded(ValueError):
 
 
 def _dispose(process):
-    with process:
-        if process.poll() is None:
+    if process.poll() is None:
+        with suppress(ProcessLookupError):
             process.kill()
+    process.wait()
+    process._coach_log.reader.join(timeout=1)
+    for pipe in (process.stdin, process.stdout, process.stderr):
+        with suppress(OSError):
+            pipe.close()  # A buffered write may fail again on close after early exit.
 
 
 def _take_idle(ticket=None):
@@ -289,7 +356,8 @@ def _keep_warm(key, process):
 def _lease(args):
     # A warm process may keep immutable definitions. Every packet still
     # rebuilds its own Session with fresh cards, rules and formations.
-    key = (WORKER.stat().st_mtime_ns, card_stats._ARCHIVE.stat().st_mtime_ns)
+    key = (WORKER, WORKER.stat().st_mtime_ns, card_stats._ARCHIVE,
+           card_stats._ARCHIVE.stat().st_mtime_ns, tuple(args))
     process = None
     item = _take_idle()
     if item:
@@ -319,9 +387,15 @@ def _launch(args):
                POWERSHELL_UPDATECHECK="Off", BAZAARCOACH_MANAGED=str(MANAGED), BAZAARCOACH_WORKER=str(WORKER))
     if lanes > 2:
         env["DOTNET_gcServer"] = "1"
-    return subprocess.Popen(args, cwd=HOME, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace",
-                            creationflags=flags, env=env)
+    try:
+        process = subprocess.Popen(args, cwd=HOME, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
+                                   creationflags=flags, env=env)
+    except OSError as exc:
+        code = getattr(exc, "winerror", None) or exc.errno
+        raise engine_host.HostFailure(f"无法启动战斗引擎（系统错误 {code}）") from exc
+    process._coach_log = engine_host.Diagnostics(process)
+    return process
 
 
 def dependencies():
@@ -331,20 +405,74 @@ def dependencies():
 
 
 @contextmanager
-def worker(packet, warnings, *, timeout=90):
+def worker(packet, warnings, *, timeout=90, diagnostics=None):
     """Line-delimited JSON. One assembly host per active report, with a watchdog."""
+    global _preferred_host
     dependencies()
     gaps = _counter_gaps(packet)
     if gaps:
         warnings.append("、".join(dict.fromkeys(gaps.values())) + "，已排除相关仓库换阵")
-    args = [str(PWSH), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", _COMMAND]
+    options = ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", _COMMAND]
+    dll = PWSH.with_suffix(".dll")
+    preferred = _preferred_host
+    cached = preferred and preferred[0] == PWSH and preferred[1].is_file() and dll.is_file()
+    host = preferred[1] if cached else None
+    # Retry only the initial handshake. Never replay a batch or the caller's
+    # context body, including when a live board is superseded.
+    with ExitStack() as stack:
+        for attempt in range(2):
+            launcher = [str(host), "exec", str(dll)] if host else [str(PWSH)]
+            label = "dotnet exec pwsh.dll" if host else "pwsh.exe"
+            try:
+                exchange = stack.enter_context(_session(launcher + options, packet, warnings, gaps, timeout))
+            except engine_host.HostFailure as exc:
+                if diagnostics:
+                    diagnostics(f"{label} · {exc} {exc.detail}".rstrip())
+                if host or attempt or not exc.cet:
+                    if host:
+                        _preferred_host = None
+                        raise engine_host.HostFailure(f"CET 兼容启动失败，{exc}。请运行 Check.cmd。") from exc
+                    raise
+                if not dll.is_file():
+                    raise engine_host.HostFailure(f"{exc}。缺少 pwsh.dll，请重新解压完整安装包。") from exc
+                host = engine_host.system_dotnet()
+                if not host:
+                    raise engine_host.HostFailure(
+                        f"{exc}。未找到系统 x64 dotnet，无法兼容启动。请检查 Windows 更新或 .NET 安装。") from exc
+                continue
+            if host:
+                _preferred_host = (PWSH, host)
+                if diagnostics:
+                    diagnostics("已使用兼容启动方式 dotnet exec pwsh.dll。")
+            break
+        try:
+            yield exchange
+        except engine_host.HostFailure as exc:
+            # An exit while executing a batch is diagnostic only. Retrying it
+            # could replay an already acknowledged simulation.
+            if diagnostics:
+                diagnostics(f"{label} · {exc} {exc.detail}".rstrip())
+            raise
+
+
+@contextmanager
+def _session(args, packet, warnings, gaps, timeout):
     with _lease(args) as process:
+        expired = Event()
+
+        def expire():
+            expired.set()
+            process.kill()
+
         def exchange(message):
-            process.stdin.write(json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n")
-            process.stdin.flush()
-            line = process.stdout.readline()
+            try:
+                process.stdin.write(json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n")
+                process.stdin.flush()
+                line = process.stdout.readline()
+            except OSError as exc:
+                raise process._coach_log.failure(expired.is_set()) from exc
             if not line:
-                raise ValueError("战斗引擎超时或已退出")
+                raise process._coach_log.failure(expired.is_set())
             try:
                 out = json.loads(line)
             except ValueError as exc:
@@ -357,7 +485,7 @@ def worker(packet, warnings, *, timeout=90):
                         row["unsupported"].append(gaps[row["layout"]])
             return out
 
-        timer = Timer(timeout, process.kill)
+        timer = Timer(timeout, expire)
         timer.daemon = True
         timer.start()
         try:
@@ -366,7 +494,10 @@ def worker(packet, warnings, *, timeout=90):
             # its ID across different days, so compare the full JSON as well.
             cache = getattr(process, "_coach_specs", {})
             templates = packet["templates"]
-            specs = {key: json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+            specs = {key: card_stats.report_value(
+                        ("wire", key),
+                        lambda value=value: json.dumps(value, ensure_ascii=False, separators=(",", ":")),
+                        template=value)
                      for key, value in templates.items()}
             wire = packet
             if cache:
@@ -381,6 +512,8 @@ def worker(packet, warnings, *, timeout=90):
             else:
                 cache.clear()
             warnings.extend(ready.get("warnings", []))
+            exchange.fit = ready.get("fit")
+            exchange.fit_warnings = tuple(ready.get("warnings", ()))
             exchange.inspect = ready.get("inspect") == 1
             yield exchange
         finally:

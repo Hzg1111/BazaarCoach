@@ -208,9 +208,27 @@ def include_copies(selected, peers):
     return list(keep)
 
 
+def offense_probe(run, indices, target, probe, seed, profile_hp, dependent):
+    """First pass only. The prefix and remainder must use the same protocol."""
+    batch = dict(pairs=[[i, target] for i in indices], samples=probe,
+                 seed=seed, benchmark=True)
+    if profile_hp:
+        batch.update(timeline=True, previewHp=2 * profile_hp, samples=min(6, probe))
+    if not profile_hp or not dependent:
+        return run(batch)
+    # HP-dependent items must fight to the actual kill at each level.
+    regular = [pair for pair in batch["pairs"] if pair[0] not in dependent]
+    exact = [pair for pair in batch["pairs"] if pair[0] in dependent]
+    rows = run(dict(batch, pairs=regular)) if regular else []
+    if exact:
+        rows.extend(run(dict(pairs=exact, samples=batch["samples"], seed=seed, benchmark=True)))
+    return sorted(rows, key=lambda row: row["layout"])
+
+
 def compare(run, names, enemies, samples, probe, seed, preview,
             weapon_counts, review_boards, source_names, *, timeline=False, profile_hp=None, families=None,
-            packet=None, bound=None, probe_seed=None, peers=None, seeking=False, protect_adjacent=False):
+            packet=None, bound=None, probe_seed=None, peers=None, seeking=False, protect_adjacent=False,
+            prefix=(), tradeoff=None):
     """Shortlist for both damage and survival, using only owned equipment."""
     count = len(names)
     target = len(enemies)
@@ -222,23 +240,12 @@ def compare(run, names, enemies, samples, probe, seed, preview,
     probe_seed = seed if probe_seed is None else probe_seed
 
     # Run offense probes for *all* candidates, not just winners against monsters.
-    batch = dict(pairs=[[i,target] for i in range(count)], samples=probe,
-                 seed=probe_seed, benchmark=True)
+    trials = list(prefix)
+    trials.extend(offense_probe(run, range(len(prefix), count), target, probe, probe_seed,
+                                profile_hp, dependent))
+    probe_samples = min(6, probe) if profile_hp else probe
     if profile_hp:
-        batch.update(timeline=True, previewHp=2 * profile_hp, samples=min(6, probe))
-    if profile_hp and dependent:
-        # HP-dependent trials already fight to the actual kill at every level.
-        # Their probes never need the post-kill extension or its JSON trace.
-        regular = [pair for pair in batch["pairs"] if pair[0] not in dependent]
-        exact = [pair for pair in batch["pairs"] if pair[0] in dependent]
-        trials = run(dict(batch, pairs=regular)) if regular else []
-        trials = sorted([*trials, *run(dict(pairs=exact, samples=batch["samples"],
-                                             seed=probe_seed, benchmark=True))],
-                        key=lambda row: row["layout"])
-    else:
-        trials = run(batch)
-    if profile_hp:
-        _profiles(trials, profile_hp, batch["samples"], dependent=dependent, run=run, seed=probe_seed, bound=bound)
+        _profiles(trials, profile_hp, probe_samples, dependent=dependent, run=run, seed=probe_seed, bound=bound)
     if callable(preview):
         preview = preview(trials, formations)
     checks = {i:[] for i in range(count)}
@@ -254,7 +261,7 @@ def compare(run, names, enemies, samples, probe, seed, preview,
     def rank(i):
         # Weapon routes use sets. Break exact ties independently of how many
         # slower candidates were eliminated before this comparison.
-        first = seeking and trials[i]["outcomes"].count("W") < batch["samples"]
+        first = seeking and trials[i]["outcomes"].count("W") < probe_samples
         return (first, field[i][0] > field.get(0, (0,))[0], speed_key(trials[i]), field[i], i)
 
     selected = {0}
@@ -337,6 +344,11 @@ def compare(run, names, enemies, samples, probe, seed, preview,
         floor = measured.get(0, {}).get("wins", 0)
         safe = [i for i in choices if measured[i]["wins"] >= floor]
         stable = [i for i in safe if measured[i]["stable"]]
+        # The HUD rejects losing the last source of control or a revive
+        # against saturated references. A faster rejected swap must not
+        # hide a second, independently validated, safe improvement.
+        if tradeoff and floor == samples * target:
+            stable = [i for i in stable if not tradeoff(i)] or stable
         perfect = [i for i in choices if measured[i]["kills"] == samples] if seeking else []
         fast = min(perfect or stable or safe or choices, key=lambda i:speed_key(speed[i]))
         best = min(choices, key=lambda i:(-measured[i]["wins"], speed_key(speed[i])))

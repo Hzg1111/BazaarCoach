@@ -84,12 +84,12 @@ class Review(unittest.TestCase):
             self.assertEqual(packet["layouts"], [self.current, tuple(self.chosen)])
             def run(batch):
                 self.batches.append(batch)
-                self.assertEqual(batch["pairs"], [[1, 0]])
+                self.assertEqual(batch["pairs"], [[1, 0], [0, 0]])
                 n = batch["samples"]
                 row = raw(1, n, n, failed=corrupt)
                 if fail and len(self.batches) == 1:
                     row["outcomes"] = "LD" + "W"*(n-2)
-                return [row]
+                return [row,raw(0,n-3,n)]
             yield run
         pool = dict(mode="pve", enemies=[dict(index=2, unknown=False), dict(index=3, unknown=False)])
         with patch("opponents.choose", return_value=pool), \
@@ -97,13 +97,14 @@ class Review(unittest.TestCase):
              patch("battle_engine.worker", worker):
             return rev.verify(self.state, request, lambda: True)
 
-    def test_lock_uses_only_selected_copy_and_new_seeds_each_time(self):
+    def test_lock_pairs_only_selected_copy_and_original_with_fresh_seeds(self):
         for count in (256, 512):
             req = self.tracker.request(self.report, 3)
             self.assertTrue(req.verify)
             self.assertEqual(req.board, tuple(self.chosen))
             self.tracker.apply(self.report, req, self.verify(req))
             self.assertEqual(self.report["rows"][0]["audit"]["wins"], count)
+            self.assertEqual(self.report["rows"][0]["originalAudit"]["samples"],count)
         seeds = [b["seed"] + i*7919 for b in self.batches for i in range(b["samples"])]
         self.assertEqual(len(set(seeds)), 512)
         self.assertIsNone(self.tracker.request(self.report, 1))
@@ -147,3 +148,42 @@ class Review(unittest.TestCase):
         self.assertTrue(self.tracker.request(report, 1).verify)
         self.assertFalse(self.tracker.request(report, 2).verify)
         self.assertEqual(self.tracker.request(report, 1).target, 750)
+
+    def test_controls_are_paired_per_challenger_but_original_keeps_its_losses(self):
+        def apply(challenger, wins, prior):
+            row = dict(index=3, wins=16, samples=16, bestWins=16, _layoutId=1,
+                       best=100, win=100, board="plan", layout=[{}], combatXp=3)
+            report = dict(mode="pve", rows=[row])
+            self.tracker.bind(report, [self.current, [(challenger, 6)]])
+            request = self.tracker.request(report, 3)
+            def record(w):
+                return dict(samples=256, wins=w, draws=0, losses=256-w,
+                            pve=dict(wonMs=w*2000, peak=100, fraction=.5))
+            self.tracker.apply(report, request, dict(record(wins), original=record(prior)))
+            return row
+
+        first = apply("B", 256, 80)
+        self.assertEqual(first["originalAudit"]["wins"], 80)
+        # Judging C against the two controls combined would keep it in error.
+        second = apply("C", 256, 256)
+        self.assertEqual(second["board"], "")
+        self.assertEqual(second["layout"], [])
+        self.assertNotIn("originalAudit", second)
+        self.assertEqual((second["audit"]["wins"], second["audit"]["samples"]), (336, 512))
+        self.assertEqual(second["review"], "seek")
+        self.assertEqual(second["pve"]["wonMs"], 336*2000)
+        third = apply("B", 256, 200)
+        self.assertEqual(third["originalAudit"]["wins"], 280)
+        self.assertEqual(third["originalAudit"]["samples"], 512)
+        self.assertEqual(third["audit"]["wins"], 512)
+
+    def test_mismatched_and_superseded_pairs_never_enter_audit(self):
+        req = self.tracker.request(self.report, 3)
+        result = self.verify(req)
+        result["original"]["samples"] -= 1
+        with self.assertRaisesRegex(ValueError, "同批"):
+            self.tracker.apply(self.report, req, result)
+        self.tracker.plans[3] = tuple(self.current)
+        with self.assertRaisesRegex(ValueError, "变化"):
+            self.tracker.apply(self.report, req, result)
+        self.assertEqual((self.tracker.tallies, self.tracker.controls), ({}, {}))

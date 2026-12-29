@@ -7,6 +7,71 @@ from pathlib import Path
 import sys
 import tempfile
 import time
+from unittest.mock import patch
+
+
+def check_same_slot(state, bronze, silver, deployed, candidates):
+    """Check the original same-slot contract independently of the full-roster winner."""
+    import battle_engine as be
+    import health_effects
+    import lineup_compare
+    import opponents
+    import placements
+    import pve_bridge
+    import simulation
+    from release_smoke import need
+
+    ids = {c["name"]: c["id"] for c in state["cards"] if c["type"]=="Item"}
+    def anchored(fish):
+        return [[ids["Double Barrel"],0],[fish,2],[ids["Cutlass"],3],
+                [ids["Bayonet"],5],[ids["Katana"],6],[ids["Shovel"],8]]
+    high, low = anchored(silver), anchored(bronze)
+    enemies = opponents.choose(state,limit=3)["enemies"]
+    found = placements.generate(state, limit=512, enemies=enemies)
+    need(all(b in found["layouts"] and b in candidates for b in (high,low)),
+         "Missing same-slot layout on the real 512 search path")
+    a, b = (found["layouts"].index(l) for l in (high,low))
+    need(a in found["peers"][b] and b in found["peers"][a],"Missing bidirectional peer comparison")
+    info = pve_bridge._formation_info(dict(pve_bridge._idle(),day=3))
+    need(info["targetHp"]==750,"Check the day-three training target")
+    for one,two in ((high,low),(low,high)):
+        # Restrict only the candidate list. Both orders must select silver
+        # using the actual worker, reference battles and HUD recommendation.
+        trial = dict(found,layouts=[found["layouts"][0],one,two],peers={1:[2],2:[1]},total=3)
+        with patch.object(placements,"generate",return_value=trial):
+            report = simulation.simulate(state,limit=512,probe_seed=75613,formation_review=True,
+                                         target_hp=750,timeline=True,retain_packet=True)
+        chosen = pve_bridge._formation_summary(info,report)["rows"][2]
+        need(chosen["recommended"] and report["_boards"][chosen["_layoutId"]]==high,
+             "Expected silver Piranha at 2 and bronze in stash in the controlled choice")
+    if dict(deployed)==dict(high):
+        return
+    # An alternative must be a demonstrable improvement over that exact
+    # baseline. Do not accept a different board on the initial 16 wins alone.
+    notes = []
+    layouts = [found["layouts"][0],high,low,sorted(deployed,key=lambda p:p[1])]
+    packet = be.request(state,layouts,enemies,notes)
+    import hero_hp
+    be.add_training_target(packet,hero_hp.estimate(3))
+    target = len(enemies)
+    count,seed = 512,714007789
+    with be.worker(packet,notes,timeout=120) as execute:
+        trials = execute(dict(pairs=[[i,target]for i in range(4)],samples=count,seed=seed,
+                              benchmark=True,timeline=True,previewHp=1500))
+        lineup_compare._profiles(trials,750,count,dependent=health_effects.dependent_layouts(packet),
+                                 run=execute,seed=seed)
+        refs = execute(dict(pairs=[[i,j] for i in range(4) for j in range(target)],samples=count,seed=seed))
+    need(not notes and target==3 and len(refs)==4*target and all(map(lineup_compare.valid,trials+refs)),
+         "Incomplete independent comparison for the Piranha fixture")
+    wins=[[r["outcomes"].count("W") for r in refs if r["layout"]==i] for i in range(4)]
+    need(all(t["outcomes"]=="W"*count and "profile_ms" in t for t in trials), "Not all 750 HP trials won")
+    need(trials[1]["profile_ms"]<trials[2]["profile_ms"] and sum(wins[1])>=sum(wins[2]),
+         "Silver lost the same-slot comparison on independent seeds")
+    need(all(x>=y for x,y in zip(wins[3],wins[1],strict=True)) and
+         lineup_compare.reliable_gain(trials[1],trials[3],4),
+         "Free-roster choice failed to improve upon the silver baseline")
+    print("Independent 512-seed comparison, five levels (ms) and reference wins",
+          [(round(t["profile_ms"],2),w) for t,w in zip(trials,wins,strict=True)])
 
 
 def run(game, app):
@@ -98,6 +163,7 @@ def run(game, app):
     need(all(families[i] != families[j] for i, j in pairs), "Merged different tiers")
     print("Different Piranha copies in first pass", len(pairs))
 
+    failures = []
     for formation in (True, False):
         state, bronze, silver = fixture(formation)
         with tempfile.TemporaryDirectory() as tmp:
@@ -124,10 +190,8 @@ def run(game, app):
                 def row(n):
                     return next(r for r in report["rows"] if r["index"] == n)
                 if formation:
-                    layout = dict(client.reviews.plans[3])
-                    need(layout.get(silver) == 2 and bronze not in layout,
-                         "Expected silver Piranha in socket 2 on the 750 HP fixture")
-                    print("Piranha selected", "Silver", row(3)["seconds"], row(3)["gain"])
+                    check_same_slot(state,bronze,silver,client.reviews.plans[3],client.cached["_boards"])
+                    print("PASS same-slot silver and full formation",row(3)["seconds"],row(3)["gain"])
                 else:
                     need(row(3)["hp"] == 650 and row(3)["wins"] < 16 and row(3)["bestWins"] == 16,
                          "Original and proposed wins must differ on the Hooligan fixture")
@@ -150,8 +214,13 @@ def run(game, app):
                 changed = client.poll(f"refresh {key} review={report['reportId']}:3")
                 need(changed["stale"] and not client.task, "Stale score verified against a different board")
                 print("PASS", report["mode"], "locked trials", a)
+            except AssertionError as exc:
+                # A formation regression must not suppress the independent PvE checks.
+                failures.append(("formation" if formation else "pve") + " " + str(exc))
+                print("FAIL", failures[-1], flush=True)
             finally:
                 client.close()
+    need(not failures, " | ".join(failures))
 
 
 if __name__ == "__main__":

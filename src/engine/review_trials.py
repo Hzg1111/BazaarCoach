@@ -33,6 +33,15 @@ def merge_progress(parts):
                 fraction=max(p["fraction"] for p in parts))
 
 
+def _accumulate(previous, sample):
+    values = {k:previous.get(k, 0) + sample[k] for k in ("samples", "wins", "draws", "losses")}
+    series = ([previous.get("pve")] if previous else []) + [sample.get("pve")]
+    progress = merge_progress(series)
+    if progress:
+        values["pve"] = progress
+    return values
+
+
 @dataclass(frozen=True)
 class Request:
     index: int
@@ -53,6 +62,9 @@ class Reviews:
         self.plans = {}
         self.original = ()
         self.tallies = {}
+        # Original scores used as a control belong to one challenger only.
+        # An earlier search may have tested a different roster or seed set.
+        self.controls = {}
         self.seed = 100_000_000 + secrets.randbelow(100_000_000)
 
     def bind(self, report, boards, only=None):
@@ -73,11 +85,6 @@ class Reviews:
                 continue
             board = tuple(map(tuple, boards[layout]))
             self.plans[i] = board
-            if hp is None and layout != 0:
-                prior = self.tallies.get(_record_key(i, tuple(map(tuple, boards[0])), None))
-                if prior:
-                    row["originalAudit"] = prior
-                    row["originalPve"] = progress_info(prior.get("pve"),row.get("combatXp"))
             self._annotate(row, board, hp)
 
     def _annotate(self, row, board, hp):
@@ -87,6 +94,26 @@ class Reviews:
             return
         key = _record_key(row["index"], board, hp)
         audit = self.tallies.get(key)
+        if hp is None and audit and dict(board) != dict(self.original):
+            original_key = _record_key(row["index"], self.original, None)
+            control = self.controls.get((original_key,key))
+            if control and control["samples"] == audit["samples"]:
+                if audit["wins"] <= control["wins"]:
+                    self.plans[row["index"]] = self.original
+                    # The comparison must use matched seeds only. Once the
+                    # original is back on screen, show all of its own trials,
+                    # including any earlier loss against this monster.
+                    audit = self.tallies.get(original_key, control)
+                    wins = row["wins"]
+                    row.pop("originalAudit",None)
+                    row.update(best=row["win"],bestWins=wins,board="",layout=[],
+                               reasonCode="original",reason="配对验证未超过原位，保留原位")
+                else:
+                    row["originalAudit"] = control
+                    row["originalPve"] = progress_info(control.get("pve"),row.get("combatXp"))
+            else:
+                row.pop("originalAudit",None)
+                row.update(reasonCode="unverified",reason="缺少同批原位结果，仅作对照")
         full = wins == total
         if audit:
             row["audit"] = audit
@@ -112,34 +139,29 @@ class Reviews:
 
     def apply(self, report, req, result):
         row = next(r for r in report["rows"] if r["index"] == req.index)
-        def add(board, tally):
-            key = _record_key(req.index, board, req.target)
-            previous = self.tallies.get(key, {})
-            self.tallies[key] = {k: previous.get(k, 0) + tally[k] for k in ("samples", "wins", "draws", "losses")}
-            parts = [tally.get("pve")]
-            if previous:
-                parts.append(previous.get("pve"))
-            merged = merge_progress(parts)
-            if merged:
-                self.tallies[key]["pve"] = merged
-            return self.tallies[key]
-        add(req.board, result)
+        key = _record_key(req.index,req.board,req.target)
+        if dict(self.plans[req.index]) != dict(req.board):
+            raise ValueError("待验证方案已变化")
+        if req.target is None and dict(req.board) != dict(self.original):
+            original = result.get("original")
+            if not original or original["samples"] != result["samples"]:
+                raise ValueError("缺少同批原位验证结果")
+            origin = _record_key(req.index,self.original,None)
+            pair = (origin,key)
+            control = _accumulate(self.controls.get(pair,{}),original)
+            candidate = _accumulate(self.tallies.get(key,{}) if pair in self.controls else {},result)
+            baseline = _accumulate(self.tallies.get(origin,{}),original)
+            self.controls[pair] = control
+            self.tallies[origin] = baseline
+            self.tallies[key] = candidate
+        else:
+            self.tallies[key] = _accumulate(self.tallies.get(key,{}),result)
         row.pop("auditFailed", None)
-        if "original" in result:
-            # Same seed pairs for a different board. Withdraw a lucky change
-            # when it no longer beats the unchanged hand in the larger test.
-            row["originalAudit"] = add(self.original, result["original"])
-            row["originalPve"] = progress_info(row["originalAudit"].get("pve"),row.get("combatXp"))
-            if result["wins"] <= result["original"]["wins"]:
-                self.plans[req.index] = self.original
-                row.pop("originalAudit")
-                row.update(best=row["win"], bestWins=row["wins"], board="",layout=[],
-                           reasonCode="original",reason="追加验证未超过原位，保留原位")
         self._annotate(row, self.plans[req.index], req.target)
 
 
 def verify(state, request, current, *, progress=None):
-    """Calibrate against actual hand first. Fight only the chosen layout."""
+    """Compare a changed PvE board to the same original on the same seeds."""
     training = request.target is not None
     pool = opponents.choose(state, limit=3)
     if pool["mode"] != ("stress" if training else "pve"):
@@ -152,6 +174,9 @@ def verify(state, request, current, *, progress=None):
     layouts = [original]
     if dict(original) != dict(request.board):
         layouts.append(request.board)
+    inv = placements.Inventory(state)
+    if not inv.legal(request.board):
+        raise ValueError("复核的站位已失效，请重新模拟")
     warnings = []
     packet = battle_engine.request(state, layouts, enemies, warnings)
     if training:
@@ -165,7 +190,7 @@ def verify(state, request, current, *, progress=None):
     pair = [len(layouts)-1, target]
     background = progress is not None
     pairs = [pair]
-    if background and not training and len(layouts)>1:
+    if not training and len(layouts)>1:
         pairs.append([0,target])
     batch_size = _BACKGROUND_BATCH if background else _BATCH
     outcomes = [""] * len(pairs)

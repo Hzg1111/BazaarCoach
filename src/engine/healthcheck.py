@@ -1,11 +1,18 @@
 """Offline installation probe. Never opens the live snapshot or writes a report."""
+import argparse
+from pathlib import Path
 import sys
 
 
-def _check():
+def _check(game=None):
     # Exercise imports first, so a missing module is reported at install time.
-    import battle_engine
     import card_stats
+    if game is not None:
+        # A staged engine has a different number of parents. Only the game
+        # data and Managed assemblies come from the existing installation.
+        card_stats._DATA = game.resolve() / "TheBazaar_Data"
+        card_stats._ARCHIVE = card_stats._DATA / "StreamingAssets/GameData.db.zip"
+    import battle_engine
     import opponents
     import pve_bridge
 
@@ -28,7 +35,7 @@ def _check():
                   player=dict(hero="Common", attributes=dict(HealthMax=300, Level=1)))
     packet = battle_engine.request(sample, [{"probe": 3}], [enemy], warnings)
     try:
-        with battle_engine.worker(packet, warnings, timeout=25) as run:
+        with battle_engine.worker(packet, warnings, timeout=25, diagnostics=print) as run:
             trial, = run(dict(pairs=[[0, 0]], samples=1, seed=41))
         if trial["errors"] or trial["outcomes"] not in {"W", "L", "D"}:
             raise ValueError("战斗测试失败，请检查当前游戏版本与模拟器的兼容性")
@@ -39,13 +46,15 @@ def _check():
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--game", type=Path)
     try:
-        _check()
+        _check(parser.parse_args().game)
     except ImportError as exc:
-        print(f"缺少引擎模块 {exc.name}，请重新安装完整发布包。", file=sys.stderr)
+        print(f"缺少引擎模块 {exc.name}，请重新安装完整发布包。")
         sys.exit(1)
     except Exception as exc:
         reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
-        print(f"引擎自检失败（{reason}）。", file=sys.stderr)
+        print(reason)
         sys.exit(1)
     print("引擎自检通过，已读取本机游戏数据并完成一场离线测试。")

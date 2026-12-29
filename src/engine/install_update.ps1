@@ -101,9 +101,14 @@ try {
     # setup.ps1 owns the game lock checks, verification, backup and rollback.
     Write-UpdateLog 'Running installer.'
     $ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
-    $tail = & $ps -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$stage\setup.ps1" -Action Install -Game $Game -NonInteractive 2>&1 | Select-Object -Last 4
+    # The child may print the real host error before reporting a rollback.
+    # Keep both the first diagnostics and the final recovery instructions.
+    $tail = & $ps -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$stage\setup.ps1" -Action Install -Game $Game -NonInteractive 2>&1
     $code = $LASTEXITCODE
-    foreach ($line in $tail) { Write-UpdateLog "$line" }
+    foreach ($line in $tail) {
+        $text = [string]$line
+        Write-UpdateLog $text.Substring(0,[Math]::Min(4096,$text.Length))
+    }
     if ($code -ne 0 -or [IO.File]::ReadAllText($installed).Trim() -ne $TargetVersion) { throw "Installer failed (exit $code)." }
     $result = 'success'
 } catch {

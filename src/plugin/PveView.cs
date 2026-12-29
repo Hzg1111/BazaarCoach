@@ -44,19 +44,38 @@ internal sealed class PveView
         internal bool AuditFailed;
         internal bool Checking { get { return VerifyTotal>0; } }
         internal bool Audited { get { return AuditTotal>0; } }
+        internal bool HasPlan
+        {
+            get
+            {
+                // A label left in an initial tied row is not a second plan.
+                // A one-sided audit still needs its own neutral comparison.
+                return Win>=0 && !String.IsNullOrEmpty(Board) &&
+                    (Best>Win || Audited || (Best==Win && ReasonCode=="uncertain" && Review=="verify"));
+            }
+        }
+        internal bool Better
+        {
+            get
+            {
+                if(!HasPlan) return false;
+                if(Audited) return OriginalTrials==AuditTotal && OriginalWins>=0 &&
+                    AuditWins<=AuditTotal && AuditWins>OriginalWins;
+                return Best>Win && ReasonCode!="unverified";
+            }
+        }
         internal double ShownRate(bool plan)
         {
-            if(Audited && plan==Better) return 100.0*AuditWins/AuditTotal;
+            if(Audited && plan==HasPlan) return 100.0*AuditWins/AuditTotal;
             if(!plan && OriginalTrials>0) return 100.0*OriginalWins/OriginalTrials;
-            return plan && Better ? Best : Win;
+            return plan && HasPlan ? Best : Win;
         }
         internal BoardLayout Layout;
-        internal bool Better { get { return Win >= 0 && (Best > Win || (Best==Win && OriginalTrials>0)) && Board.Length > 0; } }
         internal string Rate(bool recommended)
         {
             if(Checking || AuditFailed)
-                return (recommended && Better?BestWins:Wins)+"/"+Samples;
-            if(Audited && recommended==Better && AuditWins==AuditTotal)
+                return (recommended && HasPlan?BestWins:Wins)+"/"+Samples;
+            if(Audited && recommended==HasPlan && AuditWins==AuditTotal)
                 return AuditWins+"/"+AuditTotal;
             double value = ShownRate(recommended);
             if(value>99.9 && value<100) return ">99.9%";
@@ -209,9 +228,9 @@ internal sealed class PveView
                 if(!IsFormation && row.Win>=0)
                 {
                     int xp=(int?)item["combatXp"]??-1;
-                    int wins=row.Audited?row.AuditWins:row.Better?row.BestWins:row.Wins;
+                    int wins=row.Audited?row.AuditWins:row.HasPlan?row.BestWins:row.Wins;
                     row.Pace=Row.BattleLine(item["pve"],wins,row.Audited?row.AuditTotal:row.Samples,xp);
-                    if(row.Better)
+                    if(row.HasPlan)
                     {
                         row.OriginalPace=Row.BattleLine(item["originalPve"],row.OriginalTrials>0?row.OriginalWins:row.Wins,
                                                        row.OriginalTrials>0?row.OriginalTrials:row.Samples,xp);

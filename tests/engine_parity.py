@@ -108,8 +108,11 @@ def check(name, trace):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for flag in ("--game", "--before", "--after"):
+    for flag in ("--game", "--after"):
         parser.add_argument(flag, type=Path, required=True)
+    baseline = parser.add_mutually_exclusive_group(required=True)
+    baseline.add_argument("--before", type=Path, help="Independent baseline worker")
+    baseline.add_argument("--repeat", action="store_true", help="Replay in two fresh processes of the same build")
     parser.add_argument("--pwsh", type=Path, help="Override the installed BazaarCoach PowerShell runtime")
     parser.add_argument("--quick", action="store_true", help="Use four layouts and two validation samples")
     args = parser.parse_args()
@@ -122,11 +125,12 @@ def main():
     if args.quick:
         for options in phases.values():
             options.update(limit=4, samples=2)
-    before = run(args.before.resolve(), fixtures, phases)
+    before = run((args.after if args.repeat else args.before).resolve(), fixtures, phases)
     after = run(args.after.resolve(), fixtures, phases)
     compare(before, after, "traces")
     total = sum(check(name, trace) for name, trace in before.items())
-    print(f"PASS: {total} fights per DLL, identical requests, ordered results and reports")
+    scope = "per fresh process" if args.repeat else "per DLL"
+    print(f"PASS: {total} fights {scope}, identical requests, ordered results and reports")
 
 
 if __name__ == "__main__":

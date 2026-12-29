@@ -18,23 +18,17 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - name: Synthetic combat and session tests
-        run: python -B -X utf8 -m unittest discover -s tests/engine -v
-      - name: Snapshot publication
-        run: pwsh -NoProfile -File tests/plugin/test.ps1
-      - name: Report size and viewport bounds
-        run: pwsh -NoProfile -File tests/plugin/test_size.ps1
-      - name: Hidden report preparation and early hotkeys
-        run: pwsh -NoProfile -File tests/plugin/test_hud.ps1
-      - name: Deferred update installation
-        run: pwsh -NoProfile -File tests/plugin/test_update_install.ps1
-      - name: Transport, UI state and failure handling
-        run: pwsh -NoProfile -File tests/plugin/test_transport.ps1 -Python python.exe
-      - name: Validate installer syntax and source packaging
+      - name: Run the offline acceptance gate against the candidate source archive
+        run: python -I -B -X utf8 scripts/release.py --source-only --check-only
+      - name: Summarize all checks, including failures
+        if: always()
         shell: pwsh
         run: |
-          $errors = $null
-          $path = (Resolve-Path scripts/installer/setup.ps1).Path
-          $null = [Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$errors)
-          if ($errors) { throw ($errors | Out-String) }
-          python -B -X utf8 scripts/release.py --source-only
+          Get-Content -Path 'build/acceptance/*/report.md' -Encoding utf8 |
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: offline-acceptance
+          path: build/acceptance/
+          if-no-files-found: error

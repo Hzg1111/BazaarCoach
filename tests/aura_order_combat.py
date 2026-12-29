@@ -34,6 +34,72 @@ def check(game, app, worker=None):
                     tier=tier or data["StartingTier"], enchant=enchant, section="Hand",
                     tags=list(data.get("Tags") or []), attributes=observed)
 
+    def opening_order():
+        from copy import deepcopy
+        from unittest.mock import patch
+        import timing_combat
+        import placements
+        import placement_effects
+        # Two passive effects on the same priority. Reading the shield before
+        # versus after its source fires is observable even without a cooldown.
+        cards=[card("Life Preserver"),card("Katana")]
+        boards=[[("Life Preserver",0),("Katana",2)],[("Katana",0),("Life Preserver",2)]]
+        for c,(_,slot) in zip(cards,boards[0],strict=True):
+            c.update(socket=f"Socket_{slot}",size="Medium",attributes={"CooldownMax":0})
+        state=dict(run=dict(day=3,hour=3),state=dict(selection=[]),cards=cards,
+                   player=dict(hero="Vanessa",attributes=dict(Level=5,HealthMax=500)))
+        enemy=dict(name="target",hp=1000,hero="Common",attrs={},monster=False,cards=[])
+        p=deepcopy(engine.request(state,boards,[enemy],[]))
+        for c in cards:
+            rec=p["templates"][c['template']]
+            rec["Tiers"]["Bronze"]["Attributes"]["CooldownMax"]=0
+            rec["Tiers"]["Bronze"]["AbilityIds"]=["0"]
+            effect=rec["Abilities"]["0"]
+            effect.update(Priority="Medium",Trigger={"$type":"TTriggerOnFightStarted","CombatType":None})
+        effect["Action"]["ReferenceValue"]={"$type":"TReferenceValuePlayerAttribute","AttributeType":"Shield",
+            "Target":{"$type":"TTargetPlayerRelative","TargetMode":"Self","Conditions":None},
+            "DefaultValue":0.0,"Modifier":None}
+        rows=timing_combat.run(engine,[dict(p,limit=150,layoutIndex=i) for i in range(2)])
+        assert [r["hp"] for r in rows]==[990,1000]
+        with patch("client_text.record",side_effect=lambda c:p["templates"][c["template"]]):
+            key=placement_effects.make_key(state,{c["id"]:2 for c in cards})
+            assert key(boards[0])!=key(boards[1])
+            offered=placements.generate(state,64)["layouts"]
+            assert all(list(map(list,b)) in offered for b in boards)
+    opening_order()
+
+    def force_use_order():
+        # Real Piano grants Friend to Clamera. Frog Hollow should hear the
+        # forced use as well as the natural one. Removing Piano is a control.
+        import timing_combat
+        requests=[]
+        for natural,piano in ((True,True),(False,True),(False,False)):
+            names=(["Piano"] if piano else [])+["Clamera","Frog Hollow"]
+            roster, positions=[],{}
+            slot=0
+            for name in names:
+                entry=card(name)
+                entry.update(socket=f"Socket_{slot}",size=template(name)["Size"])
+                roster.append(entry)
+                positions[name]=slot
+                slot+={"Small":1,"Medium":2,"Large":3}[entry["size"]]
+            enemy=dict(name="target",hp=10000,hero="Common",attrs={},monster=False,
+                       cards=[] if natural else [dict(id="enemy",type="Item",tier="Bronze",
+                                                      template=template("Katana")["Id"],slot=0)])
+            state=dict(run=dict(day=4,hour=2),state=dict(selection=[]),cards=roster,
+                       player=dict(hero="Vanessa",attributes=dict(Level=8,HealthMax=10000)))
+            p=engine.request(state,[positions],[enemy],[])
+            requests.append(dict(p,limit=7400 if natural else 2600,layoutIndex=0))
+        for i,r in enumerate(timing_combat.run(engine,requests)):
+            when=7000 if i==0 else 2100
+            fires=[e['Ms'] for e in r['events'] if e['Kind']=='use' and e['Detail']=='Clamera']
+            edges=[e for e in r['edges'] if e['Source']['Name']=='Frog Hollow']
+            poison=[(e['Ms'],e['Amount']) for e in edges if e['Detail']=='Poison']
+            heals=[(e['Ms'],e['Amount']) for e in edges if e['Kind']=='heal-requested']
+            assert fires==[when] and poison==([(when,2)] if i<2 else []) and heals==(
+                [(when,20)] if i<2 else []),(i,fires,poison,heals)
+    force_use_order()
+
     def run(cards, *orders, enemy_cards=(), expect_warning=None):
         layouts = []
         for order in orders or [range(len(cards))]:
