@@ -1,36 +1,52 @@
-# BazaarCoach
+<div align="center">
+  <img src="docs/images/compass.png" width="108" height="108" alt="BazaarCoach 指南针与三张物品牌">
+  <h1>BazaarCoach</h1>
+  <p><strong>《大巴扎》战斗模拟器与站位优化插件</strong></p>
+  <p>
+    <a href="https://github.com/Hzg1111/BazaarCoach/releases/latest"><img src="https://img.shields.io/github/v/release/Hzg1111/BazaarCoach?style=flat-square&amp;label=Release&amp;labelColor=243240&amp;color=107C76" alt="最新版本"></a>
+    <a href="https://store.steampowered.com/app/1617400/"><img src="https://img.shields.io/badge/Steam-Windows%20x64-296692?style=flat-square&amp;labelColor=243240" alt="Steam · Windows x64"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20NC-705791?style=flat-square&amp;labelColor=243240" alt="PolyForm Noncommercial 1.0.0"></a>
+  </p>
+  <p><strong>简体中文</strong> · <a href="README.en.md">English</a>　 /　 <a href="#安装与更新">安装与更新</a> · <a href="docs/usage.md">使用说明</a> · <a href="https://github.com/Hzg1111/BazaarCoach/issues/new?template=bug.yml">问题反馈</a></p>
+</div>
 
-The Bazaar·大巴扎 局内插件，帮你估算打野胜率、优化站位。推荐阵容时也会考虑仓库里的牌。
+BazaarCoach 是《大巴扎》（The Bazaar）的非官方局内插件。按 <kbd>F9</kbd>，用当前装备、技能和仓库物品估算野怪胜率，比较不同站位和购买方案。模拟在本机完成，买卖、换位和选怪都由玩家手动操作。
+
+> **仅供参考学习使用。** [游戏官方插件政策](https://playthebazaar.com/mod-policy)明确禁止计算或模拟战斗结果。选怪前的胜率模拟属于此类功能，使用这项功能可能导致账号被暂时或永久封禁。
 
 <p align="center">
-  <a href="docs/images/pve.png"><img src="docs/images/pve.png" width="54%" align="top" alt="野怪战报示例，飞车暴徒的模拟胜率从原位 37.5% 提升到换阵后的 97.7%，下方显示最终站位"></a>
-  <a href="docs/images/formation.png"><img src="docs/images/formation.png" width="41.4%" align="top" alt="站位优化示例，对比原位、仅换位和仓库换阵的击杀时间与累计伤害曲线"></a>
+  <a href="docs/images/pve.png"><img src="docs/images/pve.png" width="54%" align="top" alt="第 3 天野怪战报，展示三个遭遇和飞车暴徒的换阵方案，图中方案验证 250 胜 6 负"></a>
+  <a href="docs/images/formation.png"><img src="docs/images/formation.png" width="41.4%" align="top" alt="第 4 天站位优化，对照原位、仅换位、仓库换阵三条累计伤害曲线，目标血量 1,000"></a>
 </p>
 
-<details>
-<summary>查看商店配阵示例</summary>
+<p align="center"><sub>左图为野怪对战，右图为站位与伤害曲线。点击图片查看大图。</sub></p>
 
-<a href="docs/images/shop.png"><img src="docs/images/shop.png" width="100%" alt="商店配阵示例，留 6 金，花 4 金买独角鲸，换上仓库里的锁匣，五档平均比不买快 0.51 秒"></a>
+## 怎么读战报
+
+**选野怪**　左图中，飞车暴徒这一行的「原位」是当前摆法，「图中方案」对应下方的卡牌排列。两套摆法使用同一批随机数对战。图中方案赢了 250 场、输了 6 场，显示为 97.7%。
+
+**调站位**　右图中，仓库换阵打到 1,000 血用时 8.21 秒，比原位快 1.35 秒。拖动伤害曲线可以比较同一时刻的输出。这里测的是无防御靶，达标比例不能当作 PvP 胜率。
+
+**逛商店**　设好留金，比较不买、单买和双买，查看新商品和仓库物品怎样搭配。[商店配阵图解](docs/usage.md#比较商店方案)
+
+<details>
+<summary>模拟次数、站位档位和重新验证</summary>
+
+- 首轮每套入围方案测试 16 场。初测全胜的野怪会自动追加 256 场独立验证，优先验证第 3 项。换阵没有多赢时，战报会撤回换阵建议。
+- 左下角可选最多 24、64、128、256 或 512 个候选站位。极限档会检查场上的单次互换和插位。「单步微调」显示进入初筛的数量和总数。
+- 点击带「荐」的方案查看最终摆法，最左边为第 0 格。悬停查看物品、品质和开场属性变化。
+- 换牌后若显示「调整前战报」，等物品落位再点「重新模拟」。点「伤害图」后可用「− / +」调整血线，或点「显示全部」查看三条曲线。
 
 </details>
 
-## 首次安装
+## 安装与更新
 
-1. 先装好 [BazaarPlusPlus（BPP）](https://bazaarplusplus.com/tutorial)，然后退出游戏。
-2. 在发布页下载版本号最新的 `BazaarCoach-版本号-win-x64.zip`，解压后双击 `Install.cmd`。
-3. 进入对局，按 **F9** 打开战报。
+适用于 **Windows 10 / 11 x64 · Steam 版**，依赖 [BazaarPlusPlus（BPP / 巴扎加加）](https://bazaarplusplus.com/tutorial) 和 BepInEx 5。完整包自带模拟运行环境。
 
-## 局内使用
+1. 确认 BPP 能正常加载，完全退出游戏。
+2. 从 [GitHub Releases](https://github.com/Hzg1111/BazaarCoach/releases/latest) 或 [国内镜像 CNB](https://cnb.cool/Hzg1111/BazaarCoach/-/releases) 选择 `BazaarCoach-版本号-win-x64.zip`。完整解压后双击 `Install.cmd`。
+3. 进入对局，等选项和物品显示完整后按 <kbd>F9</kbd>。已安装版本可在战报的「更新」页检查新版。
 
-- **选野怪**　初测 16 场全胜后，自动追加验证 256 场，优先看第 3 项。换阵没多赢就保留原位。发现败局可点「找全胜阵容」，验证全胜可点「再次验证」。
-- **看收益**　每只野怪下方显示平均击杀时间。没打过的场次会标出最多打掉多少血、最多拿几格经验。
-- **调站位**　点带「荐」的方案，按卡图从左到右摆牌。最左边是第 **0** 格，鼠标移到卡图上可看牌名、品质和目标格。
-- **看微调**　极限 512 档会检查原阵容所有单次互换和插位。卡图上方的「单步微调」是已初筛数和总数，效果相同的站位合并计算。悬停看开场冷却和伤害的变化。
-- **逛商店**　有足够金币和仓库空位时，按 F9 对比不买、单买和双买。点商品筛选，调「留金」限制花费。图中「店」是新买的牌，「仓」是从仓库换上的牌。拖动面板边框切换布局，双击复位。
-- **看伤害**　点「伤害图」对比原位和所选方案。按住曲线拖动查看同一时刻的伤害差，点「显示全部」查看三条曲线。点「− / +」调整血量。
-- **切档位**　点战报左下角，选择最多试算 24、64、128、256 或 512 个站位。想多试几套仓库搭配就升档。
-- **换牌后**　点「重新模拟」更新战报。只想试试站位，可以摆回原样继续看上次的结果。
-- **更新提醒**　点战报顶部的「更新」，可开启「启动时检查更新」。有新版时双剑旁会亮起小圆点。点下载后，等面板显示「等待退出游戏」，再正常退出游戏，约 30 秒后重新启动。
+[安装排障与卸载](docs/usage.md#常见问题) · [开发与测试](docs/development.md) · [第三方组件](THIRD-PARTY.md) · [非商业许可](LICENSE)
 
-[常见问题与卸载](docs/usage.md) · [反馈问题](https://github.com/Hzg1111/BazaarCoach/issues/new?template=bug.yml)
-
+反馈问题时请写明游戏、BPP、助手和 Windows 版本。只附脱敏的报错片段，请勿上传完整日志、快照或数据库。
