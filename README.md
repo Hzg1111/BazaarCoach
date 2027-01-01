@@ -36,8 +36,6 @@ BazaarCoach 是《大巴扎》（The Bazaar）的非官方局内插件。按 <kb
 
 1. 确认 BPP 能正常加载，完全退出游戏。
 2. 从 [GitHub Releases](https://github.com/Hzg1111/BazaarCoach/releases/latest) 或 [国内镜像 CNB](https://cnb.cool/Hzg1111/BazaarCoach/-/releases) 选择 `BazaarCoach-版本号-win-x64.zip`。完整解压后双击 `Install.cmd`。
-3. 进入对局，等选项和物品显示完整后按 <kbd>F9</kbd>。已安装版本可在战报的「更新」页检查新版。
+3. 进入对局，等选项和物品显示完整后按 <kbd>F9</kbd>。已安装版本可在战报的「更新」页检查新版HUANY
 
-[安装排障与卸载](docs/usage.md#常见问题) · [开发与测试](docs/development.md) · [第三方组件](THIRD-PARTY.md) · [非商业许可](LICENSE)
-
-反馈问题时请写明游戏、BPP、助手和 Windows 版本。只附脱敏的报错片段，请勿上传完整日志、快照或数据库。
+欢迎反馈问题
