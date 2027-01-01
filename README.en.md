@@ -40,4 +40,4 @@ BazaarCoach is an unofficial plugin for **The Bazaar**. Press <kbd>F9</kbd> to s
 
 For diagnostics, run `Check.cmd`. To remove the plugin, exit the game and run `Uninstall.cmd`. When reporting issues, include your game, BPP, BazaarCoach and Windows versions. Share only redacted error excerpts. Keep full logs, snapshots and databases private.
 
-[Detailed guide (中文)](docs/usage.md) · [Development (中文)](docs/development.md) · [Third-party notices](THIRD-PARTY.md) · [Noncommercial license](LICENSE)
+Welcome to feedback errors.
